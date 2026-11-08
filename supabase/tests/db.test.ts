@@ -1259,3 +1259,122 @@ describeDb('launchpads.site_host (0011)', () => {
     }
   });
 });
+
+describeDb('launchpads.site_host under workers.dev (0018)', () => {
+  // Skipped (not failed) on a database where migration 0018 is not applied yet.
+  let present = false;
+  beforeAll(async () => {
+    const r = await admin.query(
+      `select pg_get_constraintdef(oid) as def from pg_constraint
+       where conname = 'launchpads_site_host_check' and conrelid = 'public.launchpads'::regclass`,
+    );
+    present = /workers/.test(String(r.rows[0]?.def ?? ''));
+  });
+
+  const slugA = `t-a-${run}`;
+  const slugB = `t-b-${run}`;
+  const shapes = [
+    `lp-${slugA}.forgesites.workers.dev`,
+    `lp-${slugA}.${'s'.repeat(63)}.workers.dev`,
+    `lp-${slugA}.f.workers.dev`,
+    `lp-${slugB}.forgesites.workers.dev`,
+    `lp-${slugA}x.forgesites.workers.dev`,
+    `lp-${slugA.slice(0, -1)}.forgesites.workers.dev`,
+    `lp-${slugA}.${'s'.repeat(64)}.workers.dev`,
+    `lp-${slugA}.xn--frgesites-q9a.workers.dev`,
+    `lp-${slugA}.ab--sites.workers.dev`,
+    `lp-${slugA}.-forgesites.workers.dev`,
+    `lp-${slugA}.workers.dev`,
+    `x.lp-${slugA}.forgesites.workers.dev`,
+    `lp-${slugA}.a.b.workers.dev`,
+    `pv-${slugA}-abcdefgh2345.forgesites.workers.dev`,
+    `${slugA}.forgesites.workers.dev`,
+    `LP-${slugA}.forgesites.workers.dev`,
+    `lp-${slugA}.forgesites.workers.dev.`,
+    `lp-${slugA}.forgesites.workers.dev\n`,
+    `lp-${slugA}.forgesites.workers.dev.evil.com`,
+    'forgesites.workers.dev',
+    'a.b.c.workers.dev',
+    'workers.dev',
+    'lp-moonpad.vercel.app',
+    'moonpad.forge-sites.app',
+    'vercel.app',
+  ];
+
+  async function accepted(c: pg.Client, host: string): Promise<boolean> {
+    const code = await errorCode(c, `update launchpads set site_host = $2 where id = $1`, [
+      ids.lpA,
+      host,
+    ]);
+    if (code !== null && code !== '23514') throw new Error(`unexpected error ${code}`);
+    return code === null;
+  }
+
+  it('accepts exactly the hosts that isSiteHost(host, slug) accepts (packages/shared)', async (ctx) => {
+    if (!present) ctx.skip();
+    expect(shapes.filter((h) => isSiteHost(h, slugA)).length).toBeGreaterThan(4);
+    expect(shapes.filter((h) => !isSiteHost(h, slugA)).length).toBeGreaterThan(15);
+    await inRolledBackTx(async (c) => {
+      for (const host of shapes) {
+        expect(await accepted(c, host), JSON.stringify(host)).toBe(isSiteHost(host, slugA));
+      }
+    });
+  });
+
+  it('refuses the workers.dev host of another row, even one that is valid for that row', async (ctx) => {
+    if (!present) ctx.skip();
+    await inRolledBackTx(async (c) => {
+      const hostB = `lp-${slugB}.forgesites.workers.dev`;
+      expect(await accepted(c, hostB)).toBe(false);
+      expect(
+        await errorCode(c, `update launchpads set site_host = $2 where id = $1`, [ids.lpB, hostB]),
+      ).toBeNull();
+    });
+  });
+
+  it('refuses a slug change while a workers.dev host of the old slug is recorded', async (ctx) => {
+    if (!present) ctx.skip();
+    await inRolledBackTx(async (c) => {
+      await c.query(`update launchpads set site_host = $2 where id = $1`, [
+        ids.lpA,
+        `lp-${slugA}.forgesites.workers.dev`,
+      ]);
+      expect(
+        await errorCode(c, `update launchpads set slug = $2 where id = $1`, [
+          ids.lpA,
+          `t-c-${run}`,
+        ]),
+      ).toBe('23514');
+    });
+  });
+
+  it('never matches a slug used as a pattern', async (ctx) => {
+    if (!present) ctx.skip();
+    await inRolledBackTx(async (c) => {
+      // A row whose slug is not of the Slug shape (no CHECK on slug): no workers.dev host at all,
+      // and its characters are never read as a regular expression.
+      const lp = await q1(
+        c,
+        `insert into launchpads (owner_wallet, slug, spec) values ($1, $2, '{}') returning id`,
+        [A, `t.d-${run}`],
+      );
+      for (const host of [
+        `lp-t.d-${run}.forgesites.workers.dev`,
+        `lp-txd-${run}.forgesites.workers.dev`,
+      ]) {
+        expect(
+          await errorCode(c, `update launchpads set site_host = $2 where id = $1`, [lp, host]),
+          host,
+        ).toBe('23514');
+      }
+    });
+  });
+
+  it('keeps the rows recorded on Vercel and on a custom domain valid', async (ctx) => {
+    if (!present) ctx.skip();
+    await inRolledBackTx(async (c) => {
+      expect(await accepted(c, `lp-a-${run}.vercel.app`)).toBe(true);
+      expect(await accepted(c, `${slugA}.forge-sites.app`)).toBe(true);
+    });
+  });
+});

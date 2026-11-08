@@ -4,6 +4,34 @@ All notable changes to `@forge/shared`, published on npm as `@forgedevv/shared` 
 `@forgedevv/core` (same version). Versions follow semantic versioning. Changes before 0.3.0 are
 listed in the `@forge/core` changelog.
 
+## Unreleased
+
+### Added (client sites on Cloudflare Workers)
+
+- `site-host.ts`: host contract of the client sites. Worker names `lp-<slug>` and
+  `pv-<slug>-<12 x [a-z2-7]>` (`siteScriptName`, `previewScriptName`, `previewScriptSlug`,
+  `isPreviewScriptOf`), derived hosts (`siteWorkersDevHost`, `siteCustomHost`,
+  `previewWorkersDevHost`, `isPreviewHostOf`), configuration checks (`isWorkersSubdomain`,
+  `isClientsDomain`) and `isWorkersDevHost`. `isSiteHost`, `isVercelAppHost` and
+  `trustedSiteHost` moved here from `db.ts` (same exports).
+- `isSiteHost(value, slug?)` accepts exactly `lp-<slug>.<one label>.workers.dev` under
+  `workers.dev` (migration 0018 holds the same CHECK); `workers.dev` itself and every other name
+  under it are refused.
+- `trustedSiteHost(siteHost, slug, { clientsDomain, workersSubdomain, trustVercelApp })`. The
+  former third argument (a clients domain or null) still works and keeps the former behaviour.
+- `site-csp.ts`: the client site CSP and security headers, moved from the template
+  (`buildSiteCsp`, `buildSiteCspDirectives`, `siteSecurityHeaders`, `siteCspOriginOf`, same
+  output), and `siteHeadersFile`, the `_headers` rules of the static assets.
+- `BUILDER_SITE_INJECTED_ENV` (former `BUILDER_VERCEL_INJECTED_ENV`, kept as a deprecated alias),
+  `BUILDER_CLOUDFLARE_ENV`; `CF_WORKERS_SUBDOMAIN` and `FORGE_TRUST_VERCEL_HOSTS` in `WEB_ENV`.
+
+### Changed
+
+- `exports["."]` uses the `default` condition (was `import`), like `@forge/core`, so that the
+  template's `next.config.ts` (compiled to CommonJS by Next) can load the package.
+- The template imports the CSP from this package: a template published with
+  `prepare-template-repo` needs a release of `@forgedevv/shared` that contains `site-csp.ts`.
+
 ## 0.3.1 — 2026-10-17
 
 No change; released with `@forgedevv/core` 0.3.1.

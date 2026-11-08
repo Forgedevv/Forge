@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildSiteCsp, buildSiteCspDirectives, siteSecurityHeaders } from '@forge/shared';
 import { buildCsp, buildCspDirectives, originOf, securityHeaders } from '@/forge/security-headers';
 
 const env = {
@@ -146,5 +147,54 @@ describe('securityHeaders', () => {
   it('does not send HSTS in development', () => {
     const keys = securityHeaders(true, env).map((h) => h.key);
     expect(keys).not.toContain('Strict-Transport-Security');
+  });
+});
+
+describe('shared policy (@forge/shared site-csp)', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  // Recorded from this module before the policy moved to @forge/shared: it must not change.
+  const RECORDED_PROD_CSP = [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://plugin.jup.ag https://static.jup.ag",
+    "style-src 'self' 'unsafe-inline' https://plugin.jup.ag https://static.jup.ag https://fonts.googleapis.com",
+    "img-src 'self' data: blob: https://wsrv.nl https://pub-abc123.r2.dev https://plugin.jup.ag https://static.jup.ag https://jup.ag",
+    "font-src 'self' data: https://plugin.jup.ag https://static.jup.ag https://fonts.gstatic.com",
+    "connect-src 'self' https://forge.example https://datapi.jup.ag https://ultra-api.jup.ag https://worker.jup.ag wss://trench-stream.jup.ag",
+    'frame-src blob:',
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
+    "media-src 'none'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+
+  it('is byte-for-byte the policy this module produced before the move', () => {
+    expect(buildCsp(false, env)).toBe(RECORDED_PROD_CSP);
+  });
+
+  it('re-exports exactly the shared policy and headers', () => {
+    for (const isDev of [false, true]) {
+      for (const e of [env, {} as NodeJS.ProcessEnv]) {
+        expect(buildCsp(isDev, e)).toBe(buildSiteCsp(isDev, e));
+        expect(buildCspDirectives(isDev, e)).toEqual(buildSiteCspDirectives(isDev, e));
+        expect(securityHeaders(isDev, e)).toEqual(siteSecurityHeaders(isDev, e));
+      }
+    }
+  });
+
+  it('reads process.env when no environment is given (next.config.ts)', () => {
+    vi.stubEnv('R2_PUBLIC_URL', 'https://pub-abc123.r2.dev/launchpad');
+    vi.stubEnv('NEXT_PUBLIC_FORGE_RPC_RELAY_URL', 'https://forge.example/api/rpc');
+    expect(buildCsp(false)).toBe(RECORDED_PROD_CSP);
+    expect(securityHeaders(false)[0]).toEqual({
+      key: 'Content-Security-Policy',
+      value: RECORDED_PROD_CSP,
+    });
+    expect(buildCspDirectives(false)['img-src']).toContain('https://pub-abc123.r2.dev');
   });
 });
