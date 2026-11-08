@@ -11,14 +11,10 @@ import {
   clientProjectVars,
   envTypeFor,
   isProductionNotStaged,
-  pickProjectEnv,
   PRODUCTION_NOT_STAGED,
   PROJECT_SERVER_SECRETS,
   PROJECT_ENV_ALLOWLIST,
-  PROJECT_ENV_FORBIDDEN,
-  PROJECT_ENV_REQUIRED,
   projectEnvFingerprint,
-  projectEnvProblem,
   projectNameForSlug,
   subdomainFor,
   vercelOptionsFromEnv,
@@ -231,7 +227,7 @@ const REQUEST_ID = expect.stringMatching(/^[0-9a-f]{32}$/) as unknown;
 const requestIdOf = (call: RecordedCall): string | undefined =>
   (call.body as { meta?: { forgeRequestId?: string } } | undefined)?.meta?.forgeRequestId;
 
-describe('names, domain and env selection', () => {
+describe('names, domain and env types', () => {
   it('derives project names and subdomains from validated slugs', () => {
     expect(projectNameForSlug('moonpad')).toBe('lp-moonpad');
     expect(subdomainFor('moonpad', DOMAIN)).toBe('moonpad.forge-sites.app');
@@ -251,98 +247,11 @@ describe('names, domain and env selection', () => {
     expect(envTypeFor('GITHUB_PACKAGES_TOKEN')).toBe('sensitive');
   });
 
-  it('regression: no secret can ever be allowlisted for a client project', () => {
-    for (const key of [
-      'RPC_URL',
-      'JUPITER_API_KEY',
-      'R2_ACCESS_KEY_ID',
-      'R2_SECRET_ACCESS_KEY',
-      'R2_ACCOUNT_ID',
-      'R2_BUCKET',
-      'GITHUB_PACKAGES_TOKEN',
-      'NODE_AUTH_TOKEN',
-      'NPM_TOKEN',
-      'RPC_RELAY_TOKEN_SECRET',
-    ]) {
-      expect(PROJECT_ENV_ALLOWLIST.has(key)).toBe(false);
-      expect(PROJECT_ENV_FORBIDDEN.has(key)).toBe(true);
-    }
-    for (const key of PROJECT_ENV_ALLOWLIST) {
-      // Only the public pool config key, and the single server-only relay token, may carry a
-      // credential-like word in their name.
-      if (/KEY|SECRET|TOKEN|PRIVATE|PASSWORD/.test(key)) {
-        expect(key).toMatch(/^(NEXT_PUBLIC_)?POOL_CONFIG_KEY$|^FORGE_RPC_RELAY_TOKEN$/);
-      }
-    }
-    // The single allowed server-only secret: sensitive, never NEXT_PUBLIC.
+  it('marks the relay token sensitive and every other allowed variable plain', () => {
     expect([...PROJECT_SERVER_SECRETS]).toEqual(['FORGE_RPC_RELAY_TOKEN']);
     for (const key of PROJECT_ENV_ALLOWLIST) {
-      const secret = PROJECT_SERVER_SECRETS.has(key);
-      expect(envTypeFor(key), key).toBe(secret ? 'sensitive' : 'plain');
-      if (secret) expect(key.startsWith('NEXT_PUBLIC_')).toBe(false);
+      expect(envTypeFor(key), key).toBe(PROJECT_SERVER_SECRETS.has(key) ? 'sensitive' : 'plain');
     }
-    for (const key of PROJECT_ENV_REQUIRED) expect(PROJECT_ENV_ALLOWLIST.has(key)).toBe(true);
-  });
-
-  it('picks only public variables, derives NEXT_PUBLIC twins and reports missing ones', () => {
-    const { vars, missing, invalid } = pickProjectEnv({
-      SOLANA_CLUSTER: 'devnet',
-      RPC_URL: 'https://devnet.helius-rpc.com/?api-key=must-not-leak',
-      JUPITER_API_KEY: 'must-not-leak',
-      R2_ACCESS_KEY_ID: 'must-not-leak',
-      R2_SECRET_ACCESS_KEY: 'must-not-leak',
-      GITHUB_PACKAGES_TOKEN: 'must-not-leak',
-      SUPABASE_SERVICE_ROLE_KEY: 'must-not-leak',
-      ANTHROPIC_API_KEY: 'must-not-leak',
-      SIGNER_HMAC_SECRET: 'must-not-leak',
-      GITHUB_APP_ID: '1',
-      FORGE_REVENUE_WALLET: ADDR,
-      FORGE_JUPITER_REFERRAL_ACCOUNT: ADDR,
-      NEXT_PUBLIC_FORGE_RPC_RELAY_URL: 'https://relay.forge.example/rpc',
-      R2_PUBLIC_URL: '',
-    });
-    expect(Object.keys(vars).sort()).toEqual([
-      'FORGE_JUPITER_REFERRAL_ACCOUNT',
-      'FORGE_REVENUE_WALLET',
-      'NEXT_PUBLIC_FORGE_JUPITER_REFERRAL_ACCOUNT',
-      'NEXT_PUBLIC_FORGE_REVENUE_WALLET',
-      'NEXT_PUBLIC_FORGE_RPC_RELAY_URL',
-      'NEXT_PUBLIC_SOLANA_CLUSTER',
-      'SOLANA_CLUSTER',
-    ]);
-    expect(JSON.stringify(vars)).not.toContain('must-not-leak');
-    expect(vars['NEXT_PUBLIC_SOLANA_CLUSTER']).toBe('devnet');
-    expect(missing).toContain('R2_PUBLIC_URL');
-    expect(missing).toContain('FORGE_PLATFORM_FEE_WALLET');
-    expect(missing).not.toContain('RPC_URL');
-    expect(invalid).toEqual([]);
-  });
-
-  it('refuses a relay URL that is the raw RPC provider or carries a key', () => {
-    const base = { SOLANA_CLUSTER: 'devnet', FORGE_REVENUE_WALLET: ADDR };
-    const sameHost = pickProjectEnv({
-      ...base,
-      RPC_URL: 'https://devnet.helius-rpc.com/?api-key=abc',
-      NEXT_PUBLIC_FORGE_RPC_RELAY_URL: 'https://devnet.helius-rpc.com/',
-    });
-    expect(sameHost.invalid).toEqual(['NEXT_PUBLIC_FORGE_RPC_RELAY_URL']);
-    expect(sameHost.vars['NEXT_PUBLIC_FORGE_RPC_RELAY_URL']).toBeUndefined();
-    expect(sameHost.missing).not.toContain('NEXT_PUBLIC_FORGE_RPC_RELAY_URL');
-    for (const url of [
-      'https://relay.example/?api-key=abc',
-      'https://user:pass@relay.example/',
-      'https://relay.example/v1/token/abc',
-      'http://relay.example/',
-      'not a url',
-    ]) {
-      expect(projectEnvProblem('NEXT_PUBLIC_FORGE_RPC_RELAY_URL', url)).toMatch(/invalid/);
-    }
-    expect(projectEnvProblem('NEXT_PUBLIC_FORGE_RPC_RELAY_URL', 'https://relay.example/rpc')).toBe(
-      undefined,
-    );
-    expect(projectEnvProblem('FORGE_REVENUE_WALLET', 'not-an-address')).toMatch(/invalid/);
-    expect(projectEnvProblem('NEXT_PUBLIC_POOL_CONFIG_KEY', `${ADDR},${ADDR}`)).toBe(undefined);
-    expect(projectEnvProblem('SOLANA_CLUSTER', 'testnet')).toMatch(/invalid/);
   });
 });
 

@@ -3,13 +3,20 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { clientProjectVars, pickProjectEnv, PROJECT_ENV_REQUIRED } from './vercel.js';
+import {
+  clientProjectVars,
+  pickProjectEnv,
+  PROJECT_ENV_REQUIRED,
+  siteEnvProductionFile,
+  siteWorkerBindings,
+} from './site-env.js';
 
 /**
  * Regression (wave 5 review): the template reads public variables that the builder never set on
  * client projects, so curve trading was dead on every client site. Every `NEXT_PUBLIC_*` name the
- * template source reads must be set by the builder, or listed here with the reason it may stay
- * unset.
+ * template source reads must be set by the builder (in the build environment, where Next inlines
+ * it, and in the Worker bindings, where the API routes read it), or listed here with the reason it
+ * may stay unset.
  */
 const TEMPLATE_SRC = fileURLToPath(new URL('../../launchpad-template/src', import.meta.url));
 
@@ -63,7 +70,7 @@ const HOST_ENV: Record<string, string> = {
   R2_PUBLIC_URL: 'https://cdn.forge.example',
 };
 
-describe('client project variables cover what the template reads', () => {
+describe('client site variables cover what the template reads', () => {
   it('finds the template source', () => {
     const names = templatePublicEnvNames();
     expect(names.size).toBeGreaterThan(0);
@@ -87,6 +94,24 @@ describe('client project variables cover what the template reads', () => {
       if (vars[name] === undefined || vars[name] === '') unset.push(`${name} (${files[0]})`);
     }
     expect(unset).toEqual([]);
+  });
+
+  it('writes every NEXT_PUBLIC_* name the template reads to the build and to the Worker', () => {
+    const vars = clientProjectVars(pickProjectEnv(HOST_ENV).vars, {
+      slug: 'moonpad',
+      poolKeys: `${ADDR(5)},${ADDR(6)}`,
+      relayTokenSecret: 'relay-secret-for-tests-0123456789abcdef',
+    });
+    const file = siteEnvProductionFile(vars);
+    const bound = new Set(siteWorkerBindings(vars).map((b) => b.name));
+    const missing: string[] = [];
+    for (const [name, files] of templatePublicEnvNames()) {
+      if (name in OPTIONAL_TEMPLATE_ENV) continue;
+      const line = `${name}=${vars[name]}`;
+      if (!file.split('\n').includes(line)) missing.push(`${name} (${files[0]}): build`);
+      if (!bound.has(name)) missing.push(`${name} (${files[0]}): Worker`);
+    }
+    expect(missing).toEqual([]);
   });
 
   it('derives the public fee accounts from the FORGE values and requires them', () => {
