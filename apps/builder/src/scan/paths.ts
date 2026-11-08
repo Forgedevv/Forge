@@ -158,6 +158,22 @@ function lockedPageReason(lower: string): string | null {
 }
 
 /**
+ * Dynamic page routes (`[param]`, `[...rest]`, `[[...rest]]` in a file or folder name under
+ * src/pages/). A site hosted on Cloudflare is a static export, and the FORGE site Worker only
+ * answers one dynamic path itself: `/token/<id>`, with the exported shell of the coin page
+ * (`src/pages/token/[tokenId].tsx`, the only dynamic route of the template, which stays editable).
+ * Any other dynamic route would either fail the export or serve its literal `[param]` page for
+ * nothing: refused.
+ */
+const ALLOWED_DYNAMIC_ROUTE = 'src/pages/token/[tokenid].tsx';
+
+function dynamicRouteReason(lower: string): string | null {
+  if (!lower.startsWith('src/pages/') || lower === ALLOWED_DYNAMIC_ROUTE) return null;
+  if (!/[[\]]/.test(lower.slice('src/pages/'.length))) return null;
+  return 'dynamic page routes are not allowed (the site is a static export; only /token/[tokenId] exists)';
+}
+
+/**
  * The visual library of the template: effects (`src/components/library/`) and section variants
  * (`src/components/sections/`). Sites import them; they are trusted base code, not rescanned. Some
  * check link targets passed as props (`safeHref`, `SafeLink`): an edit removing such a check would
@@ -215,6 +231,8 @@ export function classifyPath(path: string): ZoneClass {
   if (page !== null) return { zone: 'blocked', rule: 'forge-page-locked', reason: page };
   const library = lockedLibraryReason(lower);
   if (library !== null) return { zone: 'blocked', rule: 'visual-library-locked', reason: library };
+  const dynamic = dynamicRouteReason(lower);
+  if (dynamic !== null) return { zone: 'blocked', rule: 'dynamic-route', reason: dynamic };
 
   const inSrcZone = SRC_ZONES.some((z) => path.startsWith(z));
   const inPublic = path.startsWith('public/');

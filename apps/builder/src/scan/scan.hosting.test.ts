@@ -432,3 +432,60 @@ describe('hosting platform hosts', () => {
     }
   });
 });
+
+describe('dynamic page routes (static export)', () => {
+  const page = 'export default function Page() {\n  return <main>Hi</main>;\n}\n';
+
+  for (const path of [
+    'src/pages/coins/[mint].tsx',
+    'src/pages/[slug].tsx',
+    'src/pages/blog/[...rest].tsx',
+    'src/pages/docs/[[...rest]].tsx',
+    'src/pages/[lang]/about.tsx',
+    'src/pages/token/[tokenId]/index.tsx',
+    'src/pages/token/[id].tsx',
+    'src/pages/token/[tokenId].jsx',
+  ]) {
+    it(`refuses ${path}`, () => {
+      expect(classifyPath(path)).toMatchObject({ zone: 'blocked', rule: 'dynamic-route' });
+      expect(rulesOf(scan([added(path, page)]))).toContain('dynamic-route');
+    });
+  }
+
+  it('keeps the coin page of the template editable, and brackets outside the pages free', () => {
+    const path = 'src/pages/token/[tokenId].tsx';
+    expect(classifyPath(path)).toMatchObject({ zone: 'free' });
+    expect(rulesOf(scan([modified(path, page, page.replace('Hi', 'Coin'))]))).not.toContain(
+      'dynamic-route',
+    );
+    expect(classifyPath('src/components/[draft]/Hero.tsx')).toMatchObject({ zone: 'free' });
+  });
+
+  it('keeps refusing API routes with their own rule', () => {
+    expect(classifyPath('src/pages/api/[id].ts')).toMatchObject({ rule: 'api-route' });
+  });
+});
+
+describe('packaging scripts stay locked', () => {
+  it('refuses a change to build:worker or build:cloudflare, and an esbuild change', () => {
+    const before = {
+      scripts: {
+        build: 'next build',
+        'build:cloudflare': 'node src/forge/worker/build.mjs',
+        'build:worker': 'node src/forge/worker/build.mjs worker',
+      },
+      devDependencies: { esbuild: '0.28.2' },
+    };
+    const text = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
+    for (const after of [
+      { ...before, scripts: { ...before.scripts, 'build:worker': 'node src/content/x.mjs' } },
+      { ...before, scripts: { ...before.scripts, 'build:cloudflare': 'echo skipped' } },
+      { ...before, scripts: { ...before.scripts, 'build:pages': 'next build' } },
+      { ...before, devDependencies: { esbuild: '0.28.3' } },
+    ]) {
+      expect(rulesOf(scan([modified('package.json', text(before), text(after))]))).toContain(
+        'forge-toolchain-locked',
+      );
+    }
+  });
+});

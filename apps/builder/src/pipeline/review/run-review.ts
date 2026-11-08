@@ -2,7 +2,7 @@ import type { JobRow } from '@forge/shared';
 import type { RepoFile } from '../../github.js';
 import { builderSystemPrompt } from '../../prompts/index.js';
 import { reviewTaskPrompt } from '../../prompts/review.js';
-import { BUILD_DEFAULTS, type SandboxRunner } from '../../sandbox/index.js';
+import { BUILD_DEFAULTS, type SandboxRunner, type SiteTarget } from '../../sandbox/index.js';
 import type { JobContext } from '../../worker.js';
 import { runAgent } from '../agent.js';
 import {
@@ -41,7 +41,9 @@ import {
  *
  *   capture   a separate sandbox run of the review image: no network (loopback only), no secret,
  *             the pass 1 workdir read-only, output only into a fresh folder. It starts the built
- *             site (`next start`) and a headless browser, and writes screenshots + a layout report.
+ *             site (`next start`; for a Cloudflare site, a static server over the export `out/`
+ *             that routes like the FORGE site Worker) and a headless browser, and writes
+ *             screenshots + a layout report.
  *   validate  on the host, everything from the container is untrusted (capture-output.ts).
  *   pass 2    a fresh workdir with exactly the pass 1 files plus `.forge-review/`, the agent again
  *             (same sandbox, gateway and token rules; what is left of the job budget, capped).
@@ -85,13 +87,17 @@ export interface VisualReviewInput {
   deadline: number;
 }
 
-/** argv of the capture run, inside the review image. */
-export function captureCommand(deadlineMs: number): string[] {
+/**
+ * argv of the capture run, inside the review image: `next start` of the pass 1 folder, or the
+ * static server over its export for a site hosted on Cloudflare.
+ */
+export function captureCommand(deadlineMs: number, siteTarget: SiteTarget = 'vercel'): string[] {
   return [
     'node',
     CAPTURE_IN_CONTAINER.script,
-    '--site',
-    '/workspace',
+    ...(siteTarget === 'cloudflare'
+      ? ['--static', CAPTURE_IN_CONTAINER.staticExport]
+      : ['--site', CAPTURE_IN_CONTAINER.site]),
     '--out',
     '/output',
     '--port',

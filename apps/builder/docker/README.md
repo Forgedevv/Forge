@@ -96,7 +96,11 @@ After the first agent pass of a new site has been scanned and built, the pipelin
 - the pass 1 job folder mounted read-only at `/workspace`; a fresh output folder (inside the jobs
   root, separate from the job folder) at `/output`, the only writable host path;
 - command: `node /opt/forge/review/capture.mjs --site /workspace --out /output ...`. The script
-  (plain Node ESM, no dependency) starts `next start` on `127.0.0.1:3000`, then headless Chromium
+  (plain Node ESM, no dependency) starts `next start` on `127.0.0.1:3000` (Cloudflare hosting,
+  design B: `--static /workspace/out`, a small static server over the export of the check build
+  that routes like the FORGE site Worker: `/about` is `about.html`, `/token/<id>` the coin page
+  shell `token/[tokenId].html`, anything unknown the exported `404.html` with status 404; rebuild
+  the review image to pick it up), then headless Chromium
   (`--no-sandbox`: the container is the sandbox) driven over the DevTools protocol. Every
   external request is intercepted: the Jupiter data API gets empty lists (day-one market), the
   rest fails; host names do not resolve. Pages `/`, `/create-pool`, `/about`, `/creator-fees`, at
@@ -109,6 +113,33 @@ after checking its structure and size. The second agent pass then runs as usual 
 job token), its result goes through the same scan and build, and any failure keeps the first
 pass. The same script runs on a laptop with a local Chrome or Edge (`pnpm site-test capture`,
 apps/builder/README.md).
+
+## Cloudflare packaging (`BUILDER_SITE_HOSTING=cloudflare`)
+
+With Cloudflare hosting (SPEC-CLOUDFLARE, design B), the check build of the `building` step is
+the static export (`next build` with `FORGE_SITE_TARGET=cloudflare`, output `out/`), and what is
+published is packaged again by `src/sandbox/package.ts`, in a **fresh** job folder written by
+the host from the scanned bytes (the job's commit for a preview, the release commit read back
+from GitHub for production), never the folder where the agent's code already ran:
+
+| Run     | Command                                                     | Network       | Site code runs |
+| ------- | ----------------------------------------------------------- | ------------- | -------------- |
+| install | `pnpm install --frozen-lockfile --ignore-scripts ...`       | registry only | no             |
+| Worker  | `node src/forge/worker/build.mjs worker`                    | none          | no (esbuild)   |
+| export  | `node src/forge/worker/build.mjs pages` (`next build`)      | none          | yes            |
+
+- The host reads `.forge-worker/worker.js` right after the Worker run and keeps it in memory
+  (sha256 logged): the export, which runs the site's code, can no longer change the bundle.
+- The only `.env*` file of the folder during the export is FORGE's `.env.production`
+  (`siteEnvProductionFile`: public values, never the relay token), written by the host right
+  before the export and removed right after it; any other `.env*` file refuses the packaging.
+- Everything the runs leave is untrusted (`src/cloudflare/artifacts.ts`): only
+  `.forge-worker/worker.js` (alone in its folder) and `out/**` are read, with `lstat` and
+  `O_NOFOLLOW`; symlinks, special files, hidden names, `_headers`, `_redirects`, `_routes.json`,
+  `_worker.js`, an `api` entry at the top of `out/`, too many or too large files are refused.
+  The version metadata (bindings, `_headers` rules, compatibility) is built by the host.
+- No Cloudflare token or host ever enters a container: the upload happens from the host
+  (`src/cloudflare/client.ts`), and `api.cloudflare.com` is never an egress preset.
 
 ## Updating the pinned images
 

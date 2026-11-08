@@ -10,12 +10,15 @@
  * Builds both images (unless FORGE_SANDBOX_IMAGE / FORGE_SANDBOX_PROXY_IMAGE are set),
  * then checks on a tiny sample project: registry egress works through the proxy,
  * every other destination is blocked, the build runs with no network, writes outside
- * the workdir fail, timeouts kill the container and secrets are redacted.
+ * the workdir fail, timeouts kill the container and secrets are redacted. The Cloudflare
+ * packaging (package.ts) runs on the same sample with a stand-in of the template's
+ * `src/forge/worker/build.mjs`: Worker and export steps offline, FORGE's env file seen by the
+ * export only, artifacts read by the host.
  * Network use: registry.npmjs.org only (plus the Docker Hub base image if not cached).
  */
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -24,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildSite } from './build.js';
+import { packageSite, PACKAGE_SCRIPT, SITE_ENV_FILE } from './package.js';
 import { REDACTED } from './redact.js';
 import { createSandboxRunner, type SandboxRunner } from './run.js';
 
@@ -51,6 +55,35 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 mkdirSync('dist', { recursive: true });
 writeFileSync('dist/index.html', '<p>' + isNumber(42) + '</p>');
 console.log('built');
+`;
+
+/**
+ * Stand-in of the template's packaging script: the Worker step must not see FORGE's env file and
+ * has no network; the export step reads it and writes `out/`.
+ */
+const SAMPLE_PACKAGER = `import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+const step = process.argv[2];
+const online = await new Promise((resolve) => {
+  const s = net.connect({ host: '1.1.1.1', port: 443 });
+  s.setTimeout(3000, () => { s.destroy(); resolve(false); });
+  s.on('connect', () => { s.destroy(); resolve(true); });
+  s.on('error', () => resolve(false));
+});
+if (online) throw new Error('network reachable during packaging');
+if (step === 'worker') {
+  if (existsSync('.env.production')) throw new Error('env file visible to the Worker step');
+  mkdirSync('.forge-worker', { recursive: true });
+  writeFileSync('.forge-worker/worker.js', 'export default { fetch() { return new Response("ok"); } };');
+} else if (step === 'pages') {
+  const env = readFileSync('.env.production', 'utf8');
+  mkdirSync('out/_next/static', { recursive: true });
+  writeFileSync('out/index.html', '<p>' + (env.includes('SOLANA_CLUSTER=devnet') ? 'env' : 'none') + '</p>');
+  writeFileSync('out/_next/static/main.js', 'console.log(1)');
+} else {
+  throw new Error('unknown step');
+}
+console.log('forge-' + step + ' done');
 `;
 
 /** Runs inside the sandbox and prints what it could and could not do. */
@@ -286,6 +319,33 @@ describe.skipIf(!enabled)('sandbox integration (real Docker)', () => {
         '<p>true</p>',
       );
       expect(res.steps.build?.egress).toBeNull();
+    },
+    10 * 60 * 1000,
+  );
+
+  it(
+    'packages a site: Worker then export, offline, with FORGE env file for the export only',
+    async () => {
+      const pkgDir = path.join(jobsRoot, 'job-it-package');
+      await mkdir(path.join(pkgDir, path.dirname(PACKAGE_SCRIPT)), { recursive: true });
+      for (const file of ['package.json', 'pnpm-lock.yaml']) {
+        await copyFile(path.join(workdir, file), path.join(pkgDir, file));
+      }
+      await writeFile(path.join(pkgDir, PACKAGE_SCRIPT), SAMPLE_PACKAGER);
+      const res = await packageSite(runner, pkgDir, {
+        jobId: 'it-package',
+        envFile: 'SOLANA_CLUSTER=devnet\n',
+        install: { memoryMb: 1024, homeSizeMb: 512 },
+        worker: { memoryMb: 512, homeSizeMb: 64 },
+        pages: { memoryMb: 512, homeSizeMb: 64 },
+      });
+      expect(res.ok, res.logs).toBe(true);
+      expect(res.steps.worker?.egress).toBeNull();
+      expect(res.steps.pages?.egress).toBeNull();
+      expect(Buffer.from(res.site!.worker.content).toString('utf8')).toContain('Response("ok")');
+      const home = res.site!.assets.find((a) => a.path === '/index.html')!;
+      expect(Buffer.from(home.content).toString('utf8')).toBe('<p>env</p>');
+      await expect(readFile(path.join(pkgDir, SITE_ENV_FILE))).rejects.toThrow();
     },
     10 * 60 * 1000,
   );

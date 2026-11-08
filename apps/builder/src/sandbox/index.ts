@@ -6,6 +6,7 @@ export {
   buildCommands,
   detectPackageManager,
   BUILD_DEFAULTS,
+  SITE_TARGET_ENV,
 } from './build.js';
 export type {
   BuildFailedStep,
@@ -13,7 +14,23 @@ export type {
   BuildSiteResult,
   BuildStepLimits,
   PackageManager,
+  SiteTarget,
 } from './build.js';
+export {
+  isEnvFileName,
+  PACKAGE_COMMANDS,
+  PACKAGE_DEFAULTS,
+  PACKAGE_SCRIPT,
+  packageSite,
+  packageTimeoutMs,
+  SITE_ENV_FILE,
+} from './package.js';
+export type {
+  PackagedSite,
+  PackageFailedStep,
+  PackageSiteOptions,
+  PackageSiteResult,
+} from './package.js';
 export {
   DEFAULT_EGRESS_HOSTS,
   EGRESS_PRESETS,
