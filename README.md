@@ -52,7 +52,7 @@ forge/
 ├── apps/
 │   ├── web/                   # FORGE site: chat, dashboard, API (agent 3)
 │   ├── launchpad-template/    # client site template, fork of fun-launch (agent 2)
-│   ├── builder/               # VPS worker: AI agent, sandbox, GitHub, Vercel, scan (agent 4)
+│   ├── builder/               # VPS worker: AI agent, sandbox, GitHub, Cloudflare Workers, scan (agent 4)
 │   └── signer/                # separate VPS: signer, claims, buyback, alerts (agent 5)
 ├── scripts/devnet-tests/      # day-1 on-chain tests (agent 1)
 └── supabase/migrations/       # database schema (agent 3)
@@ -60,4 +60,4 @@ forge/
 
 ## Stack
 
-TypeScript everywhere, pnpm + Turborepo monorepo, Node 20+. Solana + Meteora Dynamic Bonding Curve (`@meteora-ag/dynamic-bonding-curve-sdk`). Next.js on Vercel. Supabase (Postgres + Realtime). 2 Hetzner VPS. Helius (RPC). Squads (multisig). Claude API for the agent.
+TypeScript everywhere, pnpm + Turborepo monorepo, Node 20+. Solana + Meteora Dynamic Bonding Curve (`@meteora-ag/dynamic-bonding-curve-sdk`). Next.js: the FORGE site on its own VPS behind a Cloudflare tunnel, client sites on Cloudflare Workers. Supabase (Postgres + Realtime). 2 Hetzner VPS. Helius (RPC). Squads (multisig). Claude API for the agent.

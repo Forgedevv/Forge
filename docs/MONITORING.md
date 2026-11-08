@@ -14,7 +14,7 @@ Files: `apps/web/app/api/health/route.ts`, `apps/web/src/server/readiness.ts`.
 |---|---|---|
 | Method | `GET` only is exported. Other methods are answered by Next.js itself (405); `HEAD` is derived from `GET` by Next.js. This is framework behavior, not code in this repo | `route.ts:12` |
 | Auth | none | `route.ts:12-14` |
-| Rate limit | none in the route or in the repo for this route (the only in-app limiters are the design chat's and the RPC relay's). Anything at the platform level (Vercel firewall) is not in the repo | `src/server/chat/rate-limit.ts`, `src/server/rpc/limits.ts` (neither is used by health) |
+| Rate limit | none in the route or in the repo for this route (the only in-app limiters are the design chat's and the RPC relay's). Anything at the platform level (Cloudflare WAF rules in front of the tunnel) is not in the repo | `src/server/chat/rate-limit.ts`, `src/server/rpc/limits.ts` (neither is used by health) |
 | Runtime | `nodejs`, `dynamic = 'force-dynamic'`: evaluated at each request, never prerendered | `route.ts:3,5` |
 | Caching | `cache-control: no-store` on both 200 and 503 | `readiness.ts:155,170-171` |
 | Other headers | the site-wide security headers (HSTS on https, `X-Frame-Options: DENY`, etc.) come from `next.config.ts` and apply to every path | `next.config.ts:8-9`, `security-headers.ts` |
@@ -46,7 +46,7 @@ Only **this instance's environment configuration**, read synchronously from `pro
 | R2 uploads misconfigured | No, explicitly excluded: they answer 503 `NOT_CONFIGURED` while health stays 200 (`readiness.ts:24-25`, docs/MAINNET.md:85) |
 | The `$FORGE` gate | No (read at request time) |
 | Wrong values that are well formed (a valid but wrong RPC URL or secret) | No |
-| Vercel platform outage, DNS, TLS | Not by the route: the monitor sees a timeout, a 5xx from the platform, or a non-JSON body |
+| Cloudflare or tunnel outage (the web VPS tunnel down), DNS, TLS | Not by the route: the monitor sees a timeout, a 5xx from the platform, or a non-JSON body |
 
 A 200 therefore means "this deployment is configured and serving", nothing more. The result is also deterministic per deployment: all instances of one deployment share the same environment.
 
@@ -92,7 +92,7 @@ The builder's reachability from the outside is nil. Its startup health call goes
 | `GET /api/coin-meta/:slug` | yes | No. Public metadata of a launchpad coin from the database (service role key on the server) |
 | `POST /api/rpc` | Callers need a FORGE origin or a server token. Anonymous callers are refused in strict mode (production or mainnet) unless `RPC_RELAY_ANONYMOUS=on`, and allowed by default otherwise, narrowed to the creator fee claim's methods (`rpc/handler.ts:42-45,319`, `rpc/config.ts:249-255`) | No, and each call spends provider credits. Not a probe |
 | Builder heartbeat (`jobs.locked_at`, `builder/src/db.ts:207-213`) | No: `jobs` is readable only by the owning wallet's JWT (`supabase/migrations/0002_rls.sql`), not by anon | Only while a job is running; no idle heartbeat exists |
-| Client sites (`<slug>.<CLIENTS_DOMAIN>` or `*.vercel.app`) | yes | No: they are served by Vercel, independent of the builder |
+| Client sites (`<slug>.<CLIENTS_DOMAIN>` or `lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev`; `*.vercel.app` until CF-15) | yes | No: they are served by Cloudflare Workers, independent of the builder (a builder outage stops releases, sleep and the cut, not the sites already live) |
 
 `/api/flags` is the one public route that does exercise the database. Its behavior (`flags/flags.ts`): 200 `{"signupsPaused":false|true}` with `cache-control: public, max-age=5, s-maxage=10, stale-while-revalidate=20` (line 21); in-memory cache of 10 s (line 18); when the read fails it serves the last good value for up to 5 minutes (line 20), then 503 `{"code":"NETWORK","message":"Service status is temporarily unavailable."}` with `no-store` (lines 105-106). A database outage therefore shows with a lag of up to about 5 minutes on a warm instance, immediately on a cold one. It is a Supabase read-path probe for the web only.
 
@@ -119,7 +119,7 @@ Exact versions are the ones pinned in each `package.json` (all pinned exactly, n
 
 | Package | Version | Where | Why it matters |
 |---|---|---|---|
-| `next` | `16.4.1` | apps/web | The FORGE site and the RPC relay, internet-facing, on Vercel |
+| `next` | `16.4.1` | apps/web | The FORGE site and the RPC relay, internet-facing, on the web VPS behind the Cloudflare tunnel |
 | `next` | `15.5.28` | apps/launchpad-template | Client sites (Pages Router), each served publicly. A site keeps the version it was built with: a template bump reaches only the sites built after it. **A different major from the web app: watch both lines** |
 | `react`, `react-dom` | `19.3.0` | apps/web, template | Rendering, server components in the web app |
 | `@solana/web3.js` | `1.99.0` | web, signer, core, template, devnet-tests | Builds and parses every transaction; signer keys use it |
@@ -280,7 +280,7 @@ These follow from the sections above; they are suggestions, not repo behavior.
 |---|---|---|
 | `GET https://<web host>/api/health` every 1 to 5 minutes | 200 and exactly `{"ok":true}` | 503 with a `code` means a configuration problem to fix on the server; no response or a platform 5xx means the site is down. Do not follow redirects blindly |
 | `GET https://<web host>/api/flags` (optional) | 200 JSON with `signupsPaused` | 503 `NETWORK` means the web cannot read Supabase (with the lag described in section 2) |
-| Client site spot check | 200 on the home page of one known site | Reflects Vercel and the site, not the workers |
+| Client site spot check | 200 on the home page of one known site | Reflects Cloudflare and the site, not the builder or the signer |
 | Advisories | The tables in section 3 | Re-read this list after each dependency update, since pins move |
 
 Not available without a secret, and covered by FORGE's own alerts instead: builder and signer liveness, queue and job state, RPC provider health, model API health, wallet balances.
