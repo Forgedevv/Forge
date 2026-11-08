@@ -445,6 +445,11 @@ describe('dynamic page routes (static export)', () => {
     'src/pages/token/[tokenId]/index.tsx',
     'src/pages/token/[id].tsx',
     'src/pages/token/[tokenId].jsx',
+    // The allowed route matches exactly, case included.
+    'src/pages/token/[TokenID].tsx',
+    'src/pages/token/[tokenid].tsx',
+    'src/pages/Token/[tokenId].tsx',
+    'src/pages/token/[tokenId].TSX',
   ]) {
     it(`refuses ${path}`, () => {
       expect(classifyPath(path)).toMatchObject({ zone: 'blocked', rule: 'dynamic-route' });

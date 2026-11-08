@@ -163,13 +163,14 @@ function lockedPageReason(lower: string): string | null {
  * answers one dynamic path itself: `/token/<id>`, with the exported shell of the coin page
  * (`src/pages/token/[tokenId].tsx`, the only dynamic route of the template, which stays editable).
  * Any other dynamic route would either fail the export or serve its literal `[param]` page for
- * nothing: refused.
+ * nothing: refused. The one route allowed is matched exactly, case included: on the Linux build
+ * `src/pages/token/[TokenID].tsx` is another route (its shell is never the one the Worker serves).
  */
-const ALLOWED_DYNAMIC_ROUTE = 'src/pages/token/[tokenid].tsx';
+const ALLOWED_DYNAMIC_ROUTE = 'src/pages/token/[tokenId].tsx';
 
-function dynamicRouteReason(lower: string): string | null {
-  if (!lower.startsWith('src/pages/') || lower === ALLOWED_DYNAMIC_ROUTE) return null;
-  if (!/[[\]]/.test(lower.slice('src/pages/'.length))) return null;
+function dynamicRouteReason(path: string): string | null {
+  if (!path.toLowerCase().startsWith('src/pages/') || path === ALLOWED_DYNAMIC_ROUTE) return null;
+  if (!/[[\]]/.test(path.slice('src/pages/'.length))) return null;
   return 'dynamic page routes are not allowed (the site is a static export; only /token/[tokenId] exists)';
 }
 
@@ -231,7 +232,7 @@ export function classifyPath(path: string): ZoneClass {
   if (page !== null) return { zone: 'blocked', rule: 'forge-page-locked', reason: page };
   const library = lockedLibraryReason(lower);
   if (library !== null) return { zone: 'blocked', rule: 'visual-library-locked', reason: library };
-  const dynamic = dynamicRouteReason(lower);
+  const dynamic = dynamicRouteReason(path);
   if (dynamic !== null) return { zone: 'blocked', rule: 'dynamic-route', reason: dynamic };
 
   const inSrcZone = SRC_ZONES.some((z) => path.startsWith(z));
