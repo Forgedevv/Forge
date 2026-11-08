@@ -67,6 +67,9 @@ export type PipelineCloudflareClient = Pick<
   | 'deployVersion'
   | 'attachCustomDomain'
   | 'listCustomDomains'
+  // The cut of a launchpad disabled during a release (disable.ts `cutIfDisabledAfterDeploy`).
+  | 'uploadMaintenanceVersion'
+  | 'getSubdomain'
 >;
 
 export type PackageSiteFn = (

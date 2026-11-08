@@ -1,5 +1,6 @@
 import type { JobRow } from '@forge/shared';
 import { isPreviewHostFor, jobAnnotations, siteScript } from '../cloudflare/names.js';
+import { cutIfDisabledAfterDeploy, type CutDeps } from '../disable.js';
 import type { JobContext, JobOutcome } from '../worker.js';
 import {
   activeVersionOf,
@@ -25,7 +26,7 @@ import {
 import { PipelineError } from './errors.js';
 import { STEP_EVENTS } from './messages.js';
 import { cloudflareSiteHost } from './site-host.js';
-import { StoreError } from './store.js';
+import { LaunchpadStatusChangedError, StoreError } from './store.js';
 
 /*
  * Release of a client site on Cloudflare (SPEC-CLOUDFLARE sections 2.3, 2.5, 2.6 and 4, ticket
@@ -44,7 +45,40 @@ import { StoreError } from './store.js';
  * Re-run after a crash: when production already serves this job's version
  * (`forge1:<jobId>:<sha>`, an annotation only the builder's token can write), the release
  * already passed every check: only the end (domain, site host, status, previews) runs again.
+ *
+ * Race with the cut: the launchpad is read again right after the deployment (and when the `live`
+ * status write finds it changed). Disabled meanwhile, the site is cut at once
+ * (disable.ts `cutIfDisabledAfterDeploy`: the FORGE maintenance version is deployed again) and the
+ * step fails, instead of serving the release until the next disabled sweep.
  */
+
+/** The deps of the cut, from the pipeline's (the job's logger). */
+function cutDepsOf(deps: PipelineDeps, jobCtx: JobContext): CutDeps {
+  const cf = cloudflareOf(deps);
+  return {
+    store: deps.store,
+    github: deps.github,
+    cloudflare: { client: cf.client },
+    projectEnv: deps.config.projectEnv,
+    rpcRelayTokenSecret: deps.config.rpcRelayTokenSecret,
+    logger: jobCtx.logger,
+    ...(deps.isPaused !== undefined ? { isPaused: deps.isPaused } : {}),
+    ...(deps.alerter !== undefined ? { alerter: deps.alerter } : {}),
+  };
+}
+
+/** Throws (after the cut) when the launchpad was disabled while its release went out. */
+async function stopIfDisabledMeanwhile(
+  deps: PipelineDeps,
+  job: JobRow,
+  jobCtx: JobContext,
+): Promise<void> {
+  if (await cutIfDisabledAfterDeploy(cutDepsOf(deps, jobCtx), job.launchpad_id, 'release')) {
+    throw new PipelineError(
+      'the launchpad was disabled by FORGE during the release: the site was cut again',
+    );
+  }
+}
 
 /** URL of a preview the build step stored (`https://<host>`). */
 const PREVIEW_URL_RE = /^https:\/\/[a-z0-9.-]+\/?$/;
@@ -151,6 +185,8 @@ export async function releaseOnCloudflare(
     version.id,
     annotations['workers/message'],
   );
+  // Disabled while the version went out (after the read above): cut at once.
+  await stopIfDisabledMeanwhile(deps, job, jobCtx);
   const active = await activeVersionOf(client, script);
   if (active?.versionId !== version.id) {
     throw new PipelineError('production does not serve the released version');
@@ -243,8 +279,15 @@ export async function finishCloudflareRelease(
   }
   if (lp.launchpad.status !== 'live') {
     guard(signal);
-    // Conditional: never applies to a launchpad disabled in the meantime (fails the step).
-    await deps.store.updateLaunchpad(lp.launchpad.id, { status: 'live' });
+    // Conditional: never applies to a launchpad disabled in the meantime (fails the step, after
+    // the cut of the site that now serves the release).
+    try {
+      await deps.store.updateLaunchpad(lp.launchpad.id, { status: 'live' });
+    } catch (err) {
+      if (err instanceof LaunchpadStatusChangedError)
+        await stopIfDisabledMeanwhile(deps, job, jobCtx);
+      throw err;
+    }
   }
 
   // The launchpad's previews stop answering now that the site is live.

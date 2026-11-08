@@ -1,6 +1,8 @@
 /// <reference types="node" />
 import { OPS, type SiteMode } from '@forge/shared';
 import type { Alerter } from './alerts.js';
+// disable.ts imports this module too: only functions cross the cycle, called at run time.
+import { cutIfDisabledAfterDeploy } from './disable.js';
 import { repoNameForSlug, type GithubClient } from './github.js';
 import {
   deployModeBuild,
@@ -21,7 +23,11 @@ import {
   typedSiteConfig,
   withMode,
 } from './pipeline/site-config.js';
-import type { LaunchpadRecord, SleepStore } from './pipeline/store.js';
+import {
+  LaunchpadStatusChangedError,
+  type LaunchpadRecord,
+  type SleepStore,
+} from './pipeline/store.js';
 import {
   clientProjectVars,
   isProductionNotStaged,
@@ -235,8 +241,26 @@ export async function setLaunchpadMode(
   };
 
   let deploymentId: string;
-  if (deps.cloudflare !== undefined) {
-    const built = await deployModeBuild(deps.cloudflare, {
+  const cloudflare = deps.cloudflare;
+  /** Cloudflare: cuts the site at once when the launchpad was disabled meanwhile (disable.ts). */
+  const cutIfDisabled = async (): Promise<boolean> =>
+    cloudflare !== undefined &&
+    cutIfDisabledAfterDeploy(
+      {
+        store: deps.store,
+        github: deps.github,
+        cloudflare: { client: cloudflare.client },
+        projectEnv: deps.projectEnv,
+        rpcRelayTokenSecret: deps.rpcRelayTokenSecret,
+        logger: deps.logger,
+        ...(deps.isPaused !== undefined ? { isPaused: deps.isPaused } : {}),
+        ...(deps.alerter !== undefined ? { alerter: deps.alerter } : {}),
+      },
+      lp.id,
+      reenable ? 're-enable' : target === 'sleeping' ? 'sleep' : 'wake-up',
+    );
+  if (cloudflare !== undefined) {
+    const built = await deployModeBuild(cloudflare, {
       launchpadId: lp.id,
       slug: lp.slug,
       repo: repo.name,
@@ -245,6 +269,14 @@ export async function setLaunchpadMode(
       vars,
       assertAllowed: () => assertNotPaused(deps),
       beforeDeploy: beforeProduction,
+      // Disabled while the version went out: cut at once (the FORGE maintenance version).
+      afterDeploy: async () => {
+        if (await cutIfDisabled()) {
+          throw new PipelineError(
+            'the launchpad was disabled by FORGE during the mode change: the site was cut again',
+          );
+        }
+      },
       signal,
       logger: deps.logger,
     });
@@ -263,8 +295,14 @@ export async function setLaunchpadMode(
 
   if (status !== target) {
     guard(signal);
-    // Conditional on the status read above: never overwrites a FORGE cut made meanwhile.
-    await deps.store.updateLaunchpad(lp.id, { status: target }, { expectStatus: [status] });
+    // Conditional on the status read above: never overwrites a FORGE cut made meanwhile (and on
+    // Cloudflare, a launchpad disabled meanwhile gets its site cut again before the step fails).
+    try {
+      await deps.store.updateLaunchpad(lp.id, { status: target }, { expectStatus: [status] });
+    } catch (err) {
+      if (err instanceof LaunchpadStatusChangedError) await cutIfDisabled();
+      throw err;
+    }
   }
   deps.logger.info(
     { launchpadId: lp.id, slug: lp.slug, mode: target, deployment: deploymentId, sha },

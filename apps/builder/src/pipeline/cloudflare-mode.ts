@@ -26,14 +26,15 @@ import type { RepoSource } from './repo-snapshot.js';
  *   version: the same bindings as the live site (relay token included: the relay refuses a
  *   sleeping site's token anyway), annotated `forge1:mode-<mode>:<sha>` -> `beforeDeploy` (the
  *   launchpad and deploys_paused read again) -> deployment at 100 % (never replayed blindly) ->
- *   read back -> workers.dev as a release leaves it (on without custom domains, off with them),
- *   native preview URLs off.
+ *   `afterDeploy` (the launchpad read again: disabled meanwhile, the site is cut at once) -> read
+ *   back -> workers.dev as a release leaves it (on without custom domains, off with them), native
+ *   preview URLs off.
  *
  * `site_host` never changes here: same Worker, same host. Re-run safe: a site that already serves
  * the commit in that mode (a crash after the deployment) is not built again.
  */
 
-/** Cloudflare calls of a mode build. */
+/** Cloudflare calls of a mode build (and of the cut that may follow it, disable.ts). */
 export type ModeCloudflareClient = Pick<
   CloudflareClient,
   | 'uploadAssets'
@@ -42,6 +43,10 @@ export type ModeCloudflareClient = Pick<
   | 'getActiveDeployment'
   | 'deployVersion'
   | 'setSubdomain'
+  | 'getSubdomain'
+  | 'uploadMaintenanceVersion'
+  | 'listPreviewScripts'
+  | 'deleteScript'
 >;
 
 /** Cloudflare hosting of the site upkeep (sleep, wake-up, cut, re-enable). */
@@ -75,6 +80,11 @@ export interface ModeBuildInput {
   assertAllowed: () => Promise<void>;
   /** The launchpad and `deploys_paused` read again right before the deployment; throws to stop. */
   beforeDeploy: () => Promise<void>;
+  /**
+   * Right after the deployment: the launchpad read again, and cut at once when it was disabled
+   * meanwhile (sleep.ts); throws to stop. Absent: nothing.
+   */
+  afterDeploy?: () => Promise<void>;
   signal: AbortSignal;
   logger: WorkerLogger;
 }
@@ -196,6 +206,8 @@ export async function deployModeBuild(
     version.id,
     annotations['workers/message'],
   );
+  // Disabled while the version went out: the caller cuts the site at once and stops here.
+  await input.afterDeploy?.();
   const served = await activeVersionOf(client, script);
   if (served?.versionId !== version.id) {
     throw new PipelineError('production does not serve the mode build');

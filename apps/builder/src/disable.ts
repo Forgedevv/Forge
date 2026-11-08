@@ -131,8 +131,11 @@ export interface DisableDeps {
   modeChecked?: Set<string>;
 }
 
+/** What the cut of one launchpad needs: the sweep's deps, without the listing. */
+export type CutDeps = Omit<DisableDeps, 'store'> & { store: Pick<SleepStore, 'getLaunchpad'> };
+
 /** The deps of the Vercel cut (the Vercel client is there). */
-type VercelDisableDeps = DisableDeps & { vercel: NonNullable<DisableDeps['vercel']> };
+type VercelDisableDeps = CutDeps & { vercel: NonNullable<DisableDeps['vercel']> };
 
 /**
  * `maintenance`: the maintenance page serves production (Vercel: and the project is paused).
@@ -263,7 +266,7 @@ async function deployMaintenance(
 
 /** Makes the deployed site of one disabled launchpad cut. Throws when even the pause fails. */
 export async function cutDisabledLaunchpad(
-  deps: DisableDeps,
+  deps: CutDeps,
   launchpadId: string,
   signal: AbortSignal = new AbortController().signal,
 ): Promise<CutOutcome> {
@@ -387,7 +390,7 @@ export function isCloudflareCut(state: CloudflareCutState): boolean {
  * waits for it). Best effort: returns why it was not made, never throws but on an abort.
  */
 async function ensureDisabledMode(
-  deps: DisableDeps,
+  deps: CutDeps,
   lp: LaunchpadRecord,
   signal: AbortSignal,
 ): Promise<string | undefined> {
@@ -435,7 +438,7 @@ async function ensureDisabledMode(
 
 /** Cloudflare: the FORGE maintenance version, previews off and deleted, then the mode commit. */
 async function cutOnCloudflare(
-  deps: DisableDeps,
+  deps: CutDeps,
   client: CutCloudflareClient,
   lp: LaunchpadRecord,
   signal: AbortSignal,
@@ -543,7 +546,7 @@ export async function reenableLaunchpad(
 }
 
 async function safeAlert(
-  deps: DisableDeps,
+  deps: Pick<DisableDeps, 'alerter'>,
   level: 'high' | 'normal',
   code: string,
   message: string,
@@ -551,6 +554,60 @@ async function safeAlert(
 ): Promise<void> {
   if (!deps.alerter) return;
   await deps.alerter.alert(level, code, message, details).catch(() => undefined);
+}
+
+/**
+ * The cut of a launchpad disabled while FORGE was deploying a version of its site (a release, a
+ * sleep or a wake-up, a re-enable): called right after the deployment, it reads the status again
+ * and, when the launchpad is `disabled`, cuts the site at once (the same cut as the sweep: the
+ * FORGE maintenance version, previews off and deleted), so the new version is never served until
+ * the next sweep. Returns true when the launchpad was disabled: the caller stops (its version is
+ * no longer what production serves). Runs whatever the caller's abort signal says (it only
+ * deploys FORGE's own version) and never throws: a status that cannot be read counts as not
+ * disabled, and a cut that fails is alerted (the sweep, every few minutes, cuts it again).
+ */
+export async function cutIfDisabledAfterDeploy(
+  deps: CutDeps,
+  launchpadId: string,
+  what: string,
+): Promise<boolean> {
+  let current: LaunchpadRecord | null;
+  try {
+    current = await deps.store.getLaunchpad(launchpadId);
+  } catch (err) {
+    deps.logger.warn(
+      { launchpadId, after: what, error: sanitizeError(err) },
+      'could not read the launchpad again after a deployment (the disabled sweep still runs)',
+    );
+    return false;
+  }
+  if (!current || current.status !== 'disabled') return false;
+  const fields = { launchpadId, slug: current.slug, after: what };
+  try {
+    const outcome = await cutDisabledLaunchpad(deps, launchpadId);
+    deps.logger.warn(
+      { ...fields, state: outcome.state },
+      'launchpad disabled during a deployment: site cut at once',
+    );
+    await safeAlert(
+      deps,
+      'normal',
+      `site_cut:${current.slug}`,
+      'Disabled launchpad: cut right after a deployment that ran while it was disabled',
+      { launchpad: current.slug, after: what },
+    );
+  } catch (err) {
+    const error = sanitizeError(err);
+    deps.logger.error({ ...fields, error }, 'could not cut the site after a deployment');
+    await safeAlert(
+      deps,
+      'high',
+      `site_cut_failed:${current.slug}`,
+      'Disabled launchpad: the site could not be cut after a deployment and may still be up',
+      { launchpad: current.slug, after: what, error },
+    );
+  }
+  return true;
 }
 
 /**

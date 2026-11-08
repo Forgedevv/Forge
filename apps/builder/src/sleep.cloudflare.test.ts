@@ -318,6 +318,37 @@ describe('cloudflare: sleep mode', () => {
     h.store.beforeWrite = () => h.store.setStatus(LAUNCHPAD_ID, 'disabled');
     await expect(sleepLaunchpad(h.deps, LAUNCHPAD_ID)).rejects.toThrow(/status changed/);
     expect(h.store.get(LAUNCHPAD_ID).status).toBe('disabled');
+    // The sleeping build it had just deployed is replaced by the cut at once.
+    expect(h.cf.served(SITE)!.annotations['workers/tag']).toBe('forge-cut');
+  });
+
+  it('cuts the site at once when the launchpad is disabled while the mode build goes out', async () => {
+    const h = await setup();
+    let disabled = false;
+    h.cf.onCall = (op) => {
+      if (op === 'deployVersion' && !disabled) {
+        disabled = true;
+        h.store.setStatus(LAUNCHPAD_ID, 'disabled');
+      }
+    };
+    await expect(sleepLaunchpad(h.deps, LAUNCHPAD_ID)).rejects.toThrow(
+      /disabled by FORGE during the mode change: the site was cut/,
+    );
+    const served = h.cf.served(SITE)!;
+    expect(served.annotations['workers/tag']).toBe('forge-cut');
+    expect(served.annotations['workers/message']).toBe(`forge1:cut:${LAUNCHPAD_ID}`);
+    expect(served.bindings).toEqual([]);
+    expect(h.store.get(LAUNCHPAD_ID).status).toBe('disabled');
+    expect(h.alerts).toContain('site_cut:moonpad');
+    // The mode commit of the cut follows (deploys_paused is not set).
+    expect(mode(h)).toBe('disabled');
+  });
+
+  it('keeps the mode build when the launchpad is still allowed after the deployment', async () => {
+    const h = await setup();
+    await sleepLaunchpad(h.deps, LAUNCHPAD_ID);
+    expect(h.cf.count('uploadMaintenanceVersion')).toBe(0);
+    expect(h.cf.served(SITE)!.annotations['workers/message']).toMatch(/^forge1:mode-sleeping:/);
   });
 
   describe('deploys_paused is read again before the commit, the version and the deployment', () => {

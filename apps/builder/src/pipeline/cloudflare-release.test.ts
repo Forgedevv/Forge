@@ -249,6 +249,58 @@ describe('cloudflare: what a release refuses', () => {
     expect(h.store.siteHost(LAUNCHPAD_ID)).toBeUndefined();
   });
 
+  it('cuts the site at once when the launchpad is disabled while the release goes out', async () => {
+    const h = harness();
+    const job = await approvedCreation(h);
+    const previews = h.cloudflare.previewsOf('moonpad');
+    expect(previews).toHaveLength(1);
+    let disabled = false;
+    h.cloudflare.onCall = (op) => {
+      // The team disables the launchpad right as the release is deployed.
+      if (op === 'deployVersion' && !disabled) {
+        disabled = true;
+        h.store.setStatus(LAUNCHPAD_ID, 'disabled');
+      }
+    };
+    const err = await runStep(h, job).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PipelineError);
+    expect((err as Error).message).toMatch(
+      /disabled by FORGE during the release: the site was cut/,
+    );
+    // Production serves the FORGE maintenance version again, not the release.
+    const served = h.cloudflare.served(SITE)!;
+    expect(served.annotations['workers/tag']).toBe('forge-cut');
+    expect(served.annotations['workers/message']).toBe(`forge1:cut:${LAUNCHPAD_ID}`);
+    expect(served.bindings).toEqual([]);
+    expect(h.cloudflare.previewsOf('moonpad')).toEqual([]);
+    expect(h.cloudflare.scripts.get(SITE)!.subdomain.previewsEnabled).toBe(false);
+    // Nothing of the release is recorded; the launchpad stays disabled.
+    expect(h.store.siteHost(LAUNCHPAD_ID)).toBeUndefined();
+    expect(h.store.get(LAUNCHPAD_ID).status).toBe('disabled');
+    expect(h.alerts.map((a) => a.code)).toContain('site_cut:moonpad');
+  });
+
+  it('cuts the site when the live status write finds the launchpad disabled', async () => {
+    const h = harness();
+    const job = await approvedCreation(h);
+    h.store.beforeWrite = (_id, patch) => {
+      if (patch.status === 'live') h.store.setStatus(LAUNCHPAD_ID, 'disabled');
+    };
+    await expect(runStep(h, job)).rejects.toThrow(/disabled by FORGE during the release/);
+    expect(h.cloudflare.served(SITE)!.annotations['workers/tag']).toBe('forge-cut');
+    expect(h.cloudflare.previewsOf('moonpad')).toEqual([]);
+  });
+
+  it('keeps the release when the launchpad is still allowed after the deployment', async () => {
+    const h = harness();
+    const job = await approvedCreation(h);
+    await runStep(h, job);
+    expect(h.cloudflare.served(SITE)!.annotations).toEqual(
+      jobAnnotations(CREATE_JOB_ID, h.github.repos.get(REPO)!.branches.get('main')!),
+    );
+    expect(h.cloudflare.count('uploadMaintenanceVersion')).toBe(0);
+  });
+
   it('never deploys while deploys_paused is set, or cannot be read', async () => {
     for (const flag of [true, new Error('db down')]) {
       const h = harness();
