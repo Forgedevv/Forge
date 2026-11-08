@@ -25,8 +25,14 @@ the template imports `site-csp.ts`, and `prepare-template-repo` refuses a pin be
 - `site-csp.ts`: the client site CSP and security headers, moved from the template
   (`buildSiteCsp`, `buildSiteCspDirectives`, `siteSecurityHeaders`, `siteCspOriginOf`, same
   output), and `siteHeadersFile`, the `_headers` rules of the static assets.
+- `site-limits.ts`: the per-client rate limits of the FORGE site Worker (`SITE_RATE_LIMITS`: one
+  Cloudflare Rate Limiting binding per API route, `/api/coins` 300 and `/api/upload` 30 requests
+  per minute per client address and site), `siteRateLimitFor`, `siteRateLimitKey` and
+  `siteRateLimitProblem`. The builder adds the bindings to every site version; the site Worker
+  reads them.
 - `BUILDER_SITE_INJECTED_ENV` (former `BUILDER_VERCEL_INJECTED_ENV`, kept as a deprecated alias),
-  `BUILDER_CLOUDFLARE_ENV`; `CF_WORKERS_SUBDOMAIN` and `FORGE_TRUST_VERCEL_HOSTS` in `WEB_ENV`.
+  `BUILDER_CLOUDFLARE_ENV` (with `CF_SITE_RATE_LIMITS`); `CF_WORKERS_SUBDOMAIN` and
+  `FORGE_TRUST_VERCEL_HOSTS` in `WEB_ENV`.
 
 ### Changed
 

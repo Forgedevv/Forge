@@ -1402,6 +1402,8 @@ export class FakeCloudflare extends Recorder implements PipelineCloudflareClient
       if (previewSlugOf(name) !== null) {
         bindings.push({ type: 'plain_text', name: SITE_PREVIEW_BINDING, text: '1' });
       }
+      for (const rule of input.rateLimits ?? [])
+        bindings.push({ type: 'ratelimit', name: rule.binding });
       let assets: FakeVersion['assets'] = null;
       if (input.assets) {
         const paths = this.uploads.get(input.assets.jwt);

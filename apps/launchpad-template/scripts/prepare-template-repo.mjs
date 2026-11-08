@@ -154,6 +154,7 @@ export const SECRET_PATTERNS = [
 export const CLOUDFLARE_PACKAGING = Object.freeze({
   files: Object.freeze([
     'next.config.ts',
+    'src/forge/ip-bucket.ts',
     'src/forge/next-config.ts',
     'src/forge/site-runtime.ts',
     'src/forge/worker/adapter.ts',
@@ -171,9 +172,9 @@ export const CLOUDFLARE_PACKAGING = Object.freeze({
   /**
    * Lowest published version of each FORGE package the site Worker and the build switch work
    * with: `@forgedevv/shared` 0.4.0 is the first release holding `site-csp.ts`
-   * (`buildSiteCsp`, `siteSecurityHeaders`, `PREVIEW_ROBOTS_HEADER`), which the template imports;
-   * `@forgedevv/core` is released with it (same version, and it depends on that exact shared
-   * release).
+   * (`buildSiteCsp`, `siteSecurityHeaders`, `PREVIEW_ROBOTS_HEADER`) and `site-limits.ts` (the
+   * site Worker's `SITE_RATE_LIMITS`), which the template imports; `@forgedevv/core` is released
+   * with it (same version, and it depends on that exact shared release).
    */
   minPackageVersions: Object.freeze({
     '@forge/core': '0.4.0',

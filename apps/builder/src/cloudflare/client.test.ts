@@ -1,4 +1,5 @@
 /// <reference types="node" />
+import { SITE_RATE_LIMITS } from '@forge/shared';
 import { describe, expect, it } from 'vitest';
 import { json, stubFetch, type RecordedCall, type Route } from '../http-mock.js';
 import { ServiceError, type RetryEvent } from '../http.js';
@@ -121,10 +122,17 @@ describe('client options', () => {
       clientsDomain: 'forge-sites.app',
       plan: 'free',
       compatibilityDate: '2026-10-01',
+      siteRateLimits: true,
     });
     expect(
       cloudflareSettingsFromEnv({ ...env, CF_CLIENTS_ZONE_ID: ZONE, CF_WORKERS_PLAN: 'paid' }),
     ).toMatchObject({ zoneId: ZONE, plan: 'paid' });
+    expect(cloudflareSettingsFromEnv({ ...env, CF_SITE_RATE_LIMITS: 'off' }).siteRateLimits).toBe(
+      false,
+    );
+    expect(() => cloudflareSettingsFromEnv({ ...env, CF_SITE_RATE_LIMITS: 'no' })).toThrow(
+      /CF_SITE_RATE_LIMITS/,
+    );
     let message = '';
     try {
       cloudflareSettingsFromEnv({
@@ -750,6 +758,53 @@ describe('versions', () => {
     const form = await formOf(call);
     expect((form.get('index.js') as File).type).toBe('application/javascript+module');
     expect((form.get('chunk.wasm') as File).type).toBe('application/wasm');
+  });
+
+  it('adds the per-client rate-limit bindings of a site version, unless turned off', async () => {
+    const route = {
+      method: 'POST',
+      path: /\/workers\/scripts\/lp-moon\/versions$/,
+      handler: () => ok({ id: VERSION, number: 1, startup_time_ms: 5 }),
+    } as const;
+    const on = make([route]);
+    await on.client.uploadVersion('lp-moon', siteVersion({ rateLimits: SITE_RATE_LIMITS }));
+    const meta = await metadataOf(on.stub.calls[0]!);
+    const limits = (meta.bindings as Array<{ type: string }>).filter((b) => b.type === 'ratelimit');
+    expect(limits).toEqual([
+      {
+        type: 'ratelimit',
+        name: 'FORGE_RATE_LIMIT_COINS',
+        namespace_id: '7301',
+        simple: { limit: 300, period: 60 },
+      },
+      {
+        type: 'ratelimit',
+        name: 'FORGE_RATE_LIMIT_UPLOAD',
+        namespace_id: '7302',
+        simple: { limit: 30, period: 60 },
+      },
+    ]);
+    const off = make([route], { siteRateLimits: false });
+    await off.client.uploadVersion('lp-moon', siteVersion({ rateLimits: SITE_RATE_LIMITS }));
+    const without = await metadataOf(off.stub.calls[0]!);
+    expect((without.bindings as Array<{ type: string }>).some((b) => b.type === 'ratelimit')).toBe(
+      false,
+    );
+    // A malformed or duplicate rule is refused before any request, on or off.
+    const coins = SITE_RATE_LIMITS[0]!;
+    for (const client of [on.client, off.client]) {
+      for (const rateLimits of [
+        [{ ...coins, binding: 'ASSETS' }],
+        [{ ...coins, period: 30 as 60 }],
+        [coins, coins],
+      ]) {
+        await expect(
+          client.uploadVersion('lp-moon', siteVersion({ rateLimits })),
+        ).rejects.toMatchObject({ kind: 'invalid_input' });
+      }
+    }
+    expect(on.stub.calls).toHaveLength(1);
+    expect(off.stub.calls).toHaveLength(1);
   });
 
   it('marks a preview Worker version as a preview, and never a production one', async () => {

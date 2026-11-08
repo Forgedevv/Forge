@@ -361,7 +361,7 @@ The signer never takes an address or an amount from the request: it re-reads eve
 | `FORGE_TRUST_VERCEL_HOSTS` (`on`/`off`, devnet transition, refused `on` on mainnet-beta, removed in CF-15) | ✓ | | | |
 | `FORGE_TRUSTED_PROXY` (`cloudflare`: only `cf-connecting-ip`; `vercel`: until CF-15; required in production) | ✓ | | | |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY(_PATH)`, `GITHUB_ORG` | | | ✓ | |
-| `BUILDER_SITE_HOSTING` (`vercel` default, `cloudflare`; removed in CF-15), `FORGE_CF_API_TOKEN` (**secret**, host only, never in a sandbox), `FORGE_CF_ACCOUNT_ID`, `CF_CLIENTS_ZONE_ID` (optional), `CF_WORKERS_PLAN` (`free` default or `paid`: asset limits per version), `CF_COMPATIBILITY_DATE` (default `2026-10-01`) | | | ✓ (Cloudflare hosting only) | |
+| `BUILDER_SITE_HOSTING` (`vercel` default, `cloudflare`; removed in CF-15), `FORGE_CF_API_TOKEN` (**secret**, host only, never in a sandbox), `FORGE_CF_ACCOUNT_ID`, `CF_CLIENTS_ZONE_ID` (optional), `CF_WORKERS_PLAN` (`free` default or `paid`: asset limits per version), `CF_COMPATIBILITY_DATE` (default `2026-10-01`), `CF_SITE_RATE_LIMITS` (`on` default or `off`: per-client rate-limit bindings of the site Worker) | | | ✓ (Cloudflare hosting only) | |
 | `VERCEL_TOKEN`, `VERCEL_TEAM_ID` (Vercel hosting only, removed in CF-15) | | | ✓ | |
 | `SIGNER_URL`, `SIGNER_HMAC_SECRET` | | | ✓ | ✓ |
 | `SIGNER_KEYSTORE_PASSPHRASE`, `SIGNER_KEYSTORE_DIR`, `SIGNER_JOURNAL_DIR`, `SIGNER_ALLOWED_IPS`, `SIGNER_MAX_LAUNCHPADS_PER_DAY` | | | | ✓ |

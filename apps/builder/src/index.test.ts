@@ -220,6 +220,7 @@ describe('Cloudflare hosting settings', () => {
       clientsDomain: 'clients.test',
       plan: 'free',
       compatibilityDate: '2026-10-01',
+      siteRateLimits: true,
     });
     const message = errorOf(() =>
       checkStartupConfig(

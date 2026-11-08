@@ -235,6 +235,7 @@ function cloudflareClientOf(settings: CloudflareSettings) {
     accountId: settings.accountId,
     plan: settings.plan,
     compatibilityDate: settings.compatibilityDate,
+    siteRateLimits: settings.siteRateLimits,
     ...(settings.zoneId !== undefined ? { zoneId: settings.zoneId } : {}),
     ...(settings.clientsDomain !== undefined ? { clientsDomain: settings.clientsDomain } : {}),
   });

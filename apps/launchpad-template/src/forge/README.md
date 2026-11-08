@@ -15,7 +15,11 @@ This zone contains all the logic that touches money, the network or the chain:
   allowlist itself lives in `@forge/shared` (`site-csp.ts`), shared with the builder and the site
   Worker.
 - `worker/`: the FORGE site Worker (Cloudflare Workers, design B). The pages are static assets;
-  the Worker only sees what is not an asset: `/api/coins` and `/api/upload` run the handlers of
+  the Worker only sees what is not an asset: `/api/coins` and `/api/upload` first pass the
+  per-client rate limit of the route (`SITE_RATE_LIMITS` of `@forge/shared`, a Workers Rate
+  Limiting binding the builder adds, keyed on the site host and the `cf-connecting-ip` bucket of
+  `ip-bucket.ts`: 429 over it; without the binding, logged once and the routes' best-effort
+  in-memory limits apply), then run the handlers of
   `src/pages/api/` unchanged through a small `Request`/`Response` adapter (`adapter.ts`), `/token/<mint>`
   gets the exported coin page shell, any other `/api` path a 404, and the rest the static assets
   and the exported 404 page (`site-worker.ts`). Every response carries the shared security headers.
@@ -25,6 +29,8 @@ This zone contains all the logic that touches money, the network or the chain:
   `build.mjs pages` runs the static export.
 - `site-runtime.ts`: which host runs the server code (`cloudflare` inside Workers, detected from
   the runtime itself, else `vercel`). Used for the client IP rule and the relay `fetch`.
+- `ip-bucket.ts`: rate-limit key of a client address (IPv4 as is, IPv6 by /64), pure, shared by
+  the per-IP limits of `/api/upload` and the site Worker's rate limits.
 - `JupiterTrade.tsx`: Jupiter Plugin (loads the external plugin script). Only rendered by `TradePanel` once a coin graduated, with the pool handle `findLaunchpadPool` issued (it takes no mint: anything else is refused). Not part of the free-zone API: `CoinTradePanel` covers graduated coins. When the plugin script fails or does not load within 15 s, it shows a fallback with a retry and a plain link to the coin on jup.ag.
 - `CoinTradePanel.tsx`: trade panel of a coin page; renders `TradePanel` for the mint (FORGE buy/sell with the 0.3% platform fee on the curve, Jupiter after graduation).
 - `TradePanel.tsx` / `BuyButton.tsx`: take a mint, never a pool. The pool is derived from the mint and this launchpad's two configs (`trade/launchpad-pool.ts`: `launchpadConfig` for its users' coins, `launchpadCoinConfig` for its own coin `launchpadCoinMint` only: anyone can create a pool for another mint on that config, and such a look-alike is never traded nor listed), looked up on-chain, and handed to the form as a handle only `findLaunchpadPool` can issue. `trade/core-adapter.ts` checks the pool's config again on-chain (`allowedConfigs` of `@forge/core`) and is the only place reading the FORGE fee accounts (build-time `NEXT_PUBLIC_*`, no override; `setSwapCore` works under tests only).

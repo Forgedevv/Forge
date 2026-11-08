@@ -80,6 +80,7 @@ export const BUILDER_CLOUDFLARE_ENV = [
   'CF_CLIENTS_ZONE_ID',
   'CF_WORKERS_PLAN',
   'CF_COMPATIBILITY_DATE',
+  'CF_SITE_RATE_LIMITS',
 ] as const;
 
 /** apps/builder. ANTHROPIC_API_KEY is used by the gateway only. */

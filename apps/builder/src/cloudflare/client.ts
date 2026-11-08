@@ -1,5 +1,10 @@
 /// <reference types="node" />
-import { isClientsDomain, isWorkersSubdomain } from '@forge/shared';
+import {
+  isClientsDomain,
+  isWorkersSubdomain,
+  siteRateLimitProblem,
+  type SiteRateLimit,
+} from '@forge/shared';
 import { z } from 'zod';
 import {
   createHttpClient,
@@ -145,6 +150,12 @@ export interface CloudflareClientOptions {
   plan?: WorkersPlan;
   /** `CF_COMPATIBILITY_DATE` of every version. Default DEFAULT_COMPATIBILITY_DATE. */
   compatibilityDate?: string;
+  /**
+   * `CF_SITE_RATE_LIMITS`: add the per-client rate-limit bindings a site version asks for
+   * (`VersionInput.rateLimits`). Default true; false drops them (the site Worker then keeps its
+   * best-effort limits), an escape hatch should Cloudflare refuse the binding on the account.
+   */
+  siteRateLimits?: boolean;
   /** How the token is verified: a user token, an account token, or try both (default). */
   tokenKind?: TokenKind | 'auto';
   /** Overrides of `WORKER_LIMITS.maxBytes` / `maxStartupMs` (never above Cloudflare's limits). */
@@ -175,6 +186,7 @@ const CloudflareEnvSchema = z.object({
   CF_CLIENTS_ZONE_ID: z.string().regex(ZONE_ID_RE).optional(),
   CF_WORKERS_PLAN: z.enum(['free', 'paid']).default('free'),
   CF_COMPATIBILITY_DATE: z.string().regex(DATE_RE).default(DEFAULT_COMPATIBILITY_DATE),
+  CF_SITE_RATE_LIMITS: z.enum(['on', 'off']).default('on'),
   CLIENTS_DOMAIN: z.string().refine(isClientsDomain).optional(),
 });
 
@@ -187,6 +199,8 @@ export interface CloudflareSettings {
   clientsDomain: string | undefined;
   plan: WorkersPlan;
   compatibilityDate: string;
+  /** `CF_SITE_RATE_LIMITS` (default on): the rate-limit bindings of site versions. */
+  siteRateLimits: boolean;
 }
 
 /**
@@ -219,6 +233,7 @@ export function cloudflareSettingsFromEnv(
     clientsDomain: e.CLIENTS_DOMAIN,
     plan: e.CF_WORKERS_PLAN,
     compatibilityDate: e.CF_COMPATIBILITY_DATE,
+    siteRateLimits: e.CF_SITE_RATE_LIMITS === 'on',
   };
 }
 
@@ -270,6 +285,12 @@ export interface VersionInput {
   bindings?: readonly SiteWorkerBinding[];
   /** Assets of the version: the completion JWT and the configuration built by the host. */
   assets?: { jwt: string; config: SiteAssetsConfig };
+  /**
+   * Per-client rate limits of the site Worker (`SITE_RATE_LIMITS` of packages/shared): one
+   * `ratelimit` binding each, checked here. Dropped when the client is built with
+   * `siteRateLimits: false`.
+   */
+  rateLimits?: readonly SiteRateLimit[];
   /** Default SITE_COMPATIBILITY_FLAGS. */
   compatibilityFlags?: readonly string[];
   /** Workers Logs. Default true. */
@@ -525,6 +546,7 @@ export function createCloudflareClient(opts: CloudflareClientOptions): Cloudflar
     WORKER_LIMITS.cloudflareMaxBytes,
   );
   const maxStartupMs = Math.min(opts.maxStartupMs ?? WORKER_LIMITS.maxStartupMs, 1_000);
+  const siteRateLimits = opts.siteRateLimits ?? true;
   const tokenKind = opts.tokenKind ?? 'auto';
 
   const http: HttpClient = createHttpClient({
@@ -880,6 +902,33 @@ export function createCloudflareClient(opts: CloudflareClientOptions): Cloudflar
     });
   }
 
+  /**
+   * The `ratelimit` bindings of a site version (wrangler's form: name, namespace id, simple
+   * limit and period). Checked whether or not they are sent: a bad rule is a bug.
+   */
+  function checkRateLimits(rules: readonly SiteRateLimit[]): Array<Record<string, unknown>> {
+    if (!Array.isArray(rules) || rules.length > 10) {
+      throw cfError('invalid_input', 'invalid rate-limit bindings');
+    }
+    const names = new Set<string>();
+    const namespaces = new Set<string>();
+    return rules.map((rule) => {
+      const problem = siteRateLimitProblem(rule);
+      if (problem !== undefined) throw cfError('invalid_input', problem);
+      if (names.has(rule.binding) || namespaces.has(rule.namespaceId)) {
+        throw cfError('invalid_input', `duplicate rate-limit binding ${rule.binding}`);
+      }
+      names.add(rule.binding);
+      namespaces.add(rule.namespaceId);
+      return {
+        type: 'ratelimit',
+        name: rule.binding,
+        namespace_id: rule.namespaceId,
+        simple: { limit: rule.limit, period: rule.period },
+      };
+    });
+  }
+
   async function uploadVersion(name: string, input: VersionInput): Promise<WorkerVersion> {
     assertForgeScriptName(name);
     assertAnnotations(input.annotations as unknown as Record<string, unknown>);
@@ -930,6 +979,7 @@ export function createCloudflareClient(opts: CloudflareClientOptions): Cloudflar
       // Decided by the Worker name, never by the caller.
       bindings.push({ type: 'plain_text', name: SITE_PREVIEW_BINDING, text: '1' });
     }
+    const rateLimitBindings = checkRateLimits(input.rateLimits ?? []);
     let assets: Record<string, unknown> | undefined;
     if (input.assets !== undefined) {
       if (typeof input.assets.jwt !== 'string' || input.assets.jwt.length < 8) {
@@ -949,7 +999,7 @@ export function createCloudflareClient(opts: CloudflareClientOptions): Cloudflar
       main_module: input.mainModule,
       compatibility_date: compatibilityDate,
       compatibility_flags: [...flags],
-      bindings,
+      bindings: [...bindings, ...(siteRateLimits ? rateLimitBindings : [])],
       annotations: { ...input.annotations },
       ...(assets !== undefined ? { assets } : {}),
       observability: { enabled: input.observability ?? true },

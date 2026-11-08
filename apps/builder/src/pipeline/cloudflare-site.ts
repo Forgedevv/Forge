@@ -1,5 +1,5 @@
 /// <reference types="node" />
-import { buildSiteCsp } from '@forge/shared';
+import { buildSiteCsp, SITE_RATE_LIMITS } from '@forge/shared';
 import { siteAssetsConfig, type AssetFile } from '../cloudflare/assets.js';
 import {
   CF_SCRIPT_NOT_FOUND,
@@ -207,9 +207,10 @@ export function packageCommit(
 
 /**
  * Uploads the assets and a new version of a packaged site on `script` (not deployed). Metadata is
- * built here, never read from the packaging output: the site's bindings, the `_headers` rules of
- * the shared CSP (`noindex` on a preview), the API routes first. The client adds the preview
- * binding to a `pv-*` Worker by itself.
+ * built here, never read from the packaging output: the site's bindings, the per-client rate
+ * limits of its API routes (`SITE_RATE_LIMITS` of packages/shared, which the site Worker reads),
+ * the `_headers` rules of the shared CSP (`noindex` on a preview), the API routes first. The
+ * client adds the preview binding to a `pv-*` Worker by itself.
  */
 export async function uploadSiteVersion(
   client: Pick<PipelineCloudflareClient, 'uploadAssets' | 'uploadVersion'>,
@@ -228,6 +229,7 @@ export async function uploadSiteVersion(
     mainModule: site.worker.name,
     annotations,
     bindings: siteWorkerBindings(vars),
+    rateLimits: SITE_RATE_LIMITS,
     assets: {
       jwt: assets.jwt,
       config: siteAssetsConfig(publicVariables(vars), { preview }),

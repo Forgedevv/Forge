@@ -90,6 +90,10 @@ describe('cloudflare: release of a new site', () => {
     // Production: no preview flag, no noindex; the launchpad's pool keys are bound.
     const bound = new Map(served.bindings.map((b) => [b.name, b.text]));
     expect(bound.has('FORGE_SITE_PREVIEW')).toBe(false);
+    expect(served.bindings.filter((b) => b.type === 'ratelimit').map((b) => b.name)).toEqual([
+      'FORGE_RATE_LIMIT_COINS',
+      'FORGE_RATE_LIMIT_UPLOAD',
+    ]);
     expect(served.assets!.headers).not.toContain('X-Robots-Tag');
     expect(bound.get('POOL_CONFIG_KEY')).toContain(LAUNCHPAD_CONFIG);
     expect(h.cloudflare.scripts.get(SITE)!.subdomain).toEqual({

@@ -1,5 +1,13 @@
-import { PREVIEW_ROBOTS_HEADER, siteSecurityHeaders, type SiteHeader } from '@forge/shared';
-import { runApiHandler, type ApiHandler } from './adapter';
+import {
+  PREVIEW_ROBOTS_HEADER,
+  siteRateLimitFor,
+  siteRateLimitKey,
+  siteSecurityHeaders,
+  type SiteHeader,
+  type SiteRateLimit,
+} from '@forge/shared';
+import { ipBucket } from '../ip-bucket';
+import { CLIENT_ADDRESS_HEADER, runApiHandler, type ApiHandler } from './adapter';
 
 /**
  * LOCKED ZONE. SERVER ONLY. The FORGE site Worker (Cloudflare Workers, design B): the pages of the
@@ -9,9 +17,14 @@ import { runApiHandler, type ApiHandler } from './adapter';
  * the site's free zones.
  *
  * Routing (`run_worker_first: ["/api/*"]` in the version's assets config):
- * - `/api/coins`, `/api/upload`: the handlers of `src/pages/api/`, unchanged, through the
- *   request/response adapter (`adapter.ts`). Their modules are loaded on the first API request
- *   of an isolate, after the bindings are copied into `process.env`;
+ * - `/api/coins`, `/api/upload`: first the per-client rate limit of the route (`SITE_RATE_LIMITS`
+ *   of `@forge/shared`, a Cloudflare Rate Limiting binding the FORGE builder adds to the version,
+ *   keyed on the site host and the `cf-connecting-ip` bucket: IPv4 as is, IPv6 by /64): over it,
+ *   429 and the handler never runs. Without the binding (or when it fails) the request goes on and
+ *   the route keeps its best-effort in-memory limits; this is logged once per isolate. Then the
+ *   handlers of `src/pages/api/`, unchanged, through the request/response adapter (`adapter.ts`).
+ *   Their modules are loaded on the first API request of an isolate, after the bindings are
+ *   copied into `process.env`;
  * - any other `/api` path: 404 `{ error }`;
  * - `/token/<id>`: the static shell of the coin page (`/token/%5BtokenId%5D`, the exported
  *   `token/[tokenId].html`; the page reads the mint from the URL in the browser). The encoded
@@ -26,7 +39,12 @@ import { runApiHandler, type ApiHandler } from './adapter';
  *
  * `GET /api/coins` answers are kept in the Cloudflare cache (`caches.default`) for the
  * `s-maxage` the handler sets (lists 15 s, one coin 10 s): Workers responses are not cached by
- * the CDN, and the handler's in-memory cache is per isolate.
+ * the CDN, and the handler's in-memory cache is per isolate (it stays: it is the only cache when
+ * the Cache API stores nothing). Cloudflare documents the Cache API as a no-op on `workers.dev`
+ * hosts; the spike (CF-00, V12) saw it store on `workers.dev` in one location, so FORGE does not
+ * rely on it there. On a custom domain (`<slug>.<CLIENTS_DOMAIN>`, a zone of the account) the
+ * Cache API is documented to work: that is the setup where this cache is effective everywhere.
+ * Never "Workers Cache" (it would bill every asset request).
  *
  * Environment: the Worker's text bindings (`plain_text` and `secret_text`, built by the FORGE
  * builder) are copied into `process.env` on every request, where the handlers and `@forge/core`
@@ -49,6 +67,11 @@ export interface ExecutionContextLike {
 export interface CacheLike {
   match(key: string): Promise<Response | undefined>;
   put(key: string, response: Response): Promise<void>;
+}
+
+/** A Cloudflare Workers Rate Limiting binding (`type: "ratelimit"`). */
+export interface RateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
 }
 
 /** Loads the module of an API route (lazily, so a page request never evaluates it). */
@@ -123,6 +146,24 @@ export function coinsCacheKey(url: URL): string | null {
   return mints.length === 1 ? `${base}?mint=${encodeURIComponent(mints[0] as string)}` : base;
 }
 
+/** The binding of `rule` in `env`, or null when the version has none (or not a usable one). */
+export function rateLimitBindingOf(
+  env: SiteWorkerEnv,
+  rule: SiteRateLimit,
+): RateLimitBinding | null {
+  const binding = env[rule.binding] as { limit?: unknown } | null | undefined;
+  return binding !== null && typeof binding === 'object' && typeof binding.limit === 'function'
+    ? (binding as RateLimitBinding)
+    : null;
+}
+
+/** Rate-limit key of the client of `request`: the site host and its address bucket. */
+export function rateLimitKeyOf(request: Request, url: URL): string {
+  const address = request.headers.get(CLIENT_ADDRESS_HEADER);
+  // No address (never seen on Workers): one shared key, so the limit still applies.
+  return siteRateLimitKey(url.hostname, (address ? ipBucket(address) : null) ?? 'unknown');
+}
+
 /** A body-less request for another static page, with the original request's headers. */
 function pageRequest(path: string, url: URL, request: Request): Request {
   return new Request(new URL(path, url), {
@@ -142,6 +183,49 @@ export function createSiteWorker(options: SiteWorkerOptions): SiteWorker {
   const log = options.log ?? ((message: string) => console.error(message));
   const cacheOf = options.cache ?? defaultCache;
   const handlers = new Map<string, Promise<ApiHandler>>();
+  /** Problems already logged by this isolate (each is logged once). */
+  const logged = new Set<string>();
+  const logOnce = (key: string, message: string): void => {
+    if (logged.has(key)) return;
+    logged.add(key);
+    log(message);
+  };
+
+  /**
+   * The per-client rate limit of an API route: a 429 response when the client is over it, null
+   * to go on. Fails open without the binding or when it throws (the route's own in-memory limits
+   * still apply), logged once per isolate.
+   */
+  async function rateLimited(
+    request: Request,
+    url: URL,
+    env: SiteWorkerEnv,
+  ): Promise<Response | null> {
+    const rule = siteRateLimitFor(url.pathname);
+    if (!rule) return null;
+    const binding = rateLimitBindingOf(env, rule);
+    if (binding === null) {
+      logOnce(
+        `absent:${rule.binding}`,
+        `site-worker: no ${rule.binding} binding: per-client limits of ${url.pathname} are best effort (per isolate)`,
+      );
+      return null;
+    }
+    let outcome: { success?: unknown };
+    try {
+      outcome = await binding.limit({ key: rateLimitKeyOf(request, url) });
+    } catch (error) {
+      logOnce(
+        `failed:${rule.binding}`,
+        `site-worker: the ${rule.binding} binding failed, requests are let through: ${error instanceof Error ? error.message : 'unknown'}`,
+      );
+      return null;
+    }
+    if (outcome?.success !== false) return null;
+    const response = jsonResponse(429, { error: 'Too many requests. Try again in a minute.' });
+    response.headers.set('retry-after', String(rule.period));
+    return response;
+  }
 
   function copyBindings(bindings: Record<string, string>): void {
     const target = options.processEnv ?? process.env;
@@ -167,11 +251,15 @@ export function createSiteWorker(options: SiteWorkerOptions): SiteWorker {
   async function api(
     request: Request,
     url: URL,
+    env: SiteWorkerEnv,
     ctx: ExecutionContextLike | undefined,
   ): Promise<Response> {
     const path = url.pathname;
     const loader = Object.hasOwn(options.routes, path) ? options.routes[path] : undefined;
     if (!loader) return jsonResponse(404, { error: 'Not found.' });
+    // Before the cache and the handler: every request of a client counts.
+    const limited = await rateLimited(request, url, env);
+    if (limited) return limited;
     const run = async (): Promise<Response> => {
       let handler: ApiHandler;
       try {
@@ -220,7 +308,7 @@ export function createSiteWorker(options: SiteWorkerOptions): SiteWorker {
   ): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
-    if (path === '/api' || path.startsWith('/api/')) return api(request, url, ctx);
+    if (path === '/api' || path.startsWith('/api/')) return api(request, url, env, ctx);
     if (TOKEN_PAGE_RE.test(path)) {
       const shell = await env.ASSETS.fetch(pageRequest(TOKEN_SHELL_PATH, url, request));
       return shell.status === 404 ? notFound(env, url, request) : shell;

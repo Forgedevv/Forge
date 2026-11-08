@@ -104,6 +104,9 @@ describe('cloudflare: preview of a new site', () => {
       text: '1',
     });
     expect(bound.get('ASSETS')?.type).toBe('assets');
+    // The per-client rate limits the site Worker reads (packages/shared SITE_RATE_LIMITS).
+    expect(bound.get('FORGE_RATE_LIMIT_COINS')?.type).toBe('ratelimit');
+    expect(bound.get('FORGE_RATE_LIMIT_UPLOAD')?.type).toBe('ratelimit');
     expect(bound.has('POOL_CONFIG_KEY')).toBe(false);
     expect(bound.get('NEXT_PUBLIC_SOLANA_CLUSTER')?.text).toBe('devnet');
 
