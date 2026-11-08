@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { trustedSiteHost, type SiteHostTrust } from '@forge/shared';
+import { isClientsDomain, trustedSiteHost, type SiteHostTrust } from '@forge/shared';
 import { isCanonicalPublicKey } from '../auth/base58';
 import { trustsAnySiteHost } from '../site-hosts';
 import { ChainReadError, type MintChecker } from './chain';
@@ -44,7 +44,8 @@ import { UploadStoreError, type LaunchpadRef, type TicketRecord, type UploadStor
  *           ed25519 signature over the exact v1 message (X link line included when present) ->
  *           per-instance wallet limit -> launchpad (slug or uuid) is the token's and live ->
  *           `auth.host` is exactly the launchpad's recorded `site_host`, when trusted
- *           (trustedSiteHost) -> `(wallet, nonce)` already seen? identical
+ *           (trustedSiteHost; in Vercel mode also its own `<slug>.<CLIENTS_DOMAIN>`, see
+ *           `checkHost`) -> `(wallet, nonce)` already seen? identical
  *           body: same ticket, other body: 409 -> durable limits per wallet and per launchpad ->
  *           mint never used (tickets, launchpad coins, on-chain account) -> ticket stored (unique
  *           constraints decide races) -> presigned write-once PUT to the staging key, size signed.
@@ -218,13 +219,26 @@ export function createUploadService(deps: UploadServiceDeps): UploadService {
    * `<slug>.<CLIENTS_DOMAIN>`, or its `*.vercel.app` alias while FORGE_TRUST_VERCEL_HOSTS is on.
    * The wallet signed the host of the page it used (the request URL host of the site), so a
    * signature made on any other host (a preview, another launchpad's site, a look-alike, a domain
-   * the builder never confirmed for this launchpad) is refused. Never a pattern, never a host
-   * derived without the record.
+   * the builder never confirmed for this launchpad) is refused. Never a pattern.
+   *
+   * One exception, Vercel mode only (`FORGE_TRUST_VERCEL_HOSTS` on, the devnet transition before
+   * Cloudflare): the launchpad's own `<slug>.<CLIENTS_DOMAIN>` is accepted without a record, as it
+   * was before the move (a site attached to its Vercel domain does not always get a host
+   * recorded). With Cloudflare hosting (the flag off, its default once CF_WORKERS_SUBDOMAIN is
+   * set, always on mainnet) only the recorded host counts.
    */
   function checkHost(host: string, launchpad: LaunchpadRef): void {
     if (deps.allowLocalHosts && LOCAL_HOST.test(host)) return;
     const recorded = trustedSiteHost(launchpad.siteHost, launchpad.slug, deps.siteHosts);
     if (recorded !== null && host === recorded) return;
+    const { clientsDomain, trustVercelApp } = deps.siteHosts;
+    if (
+      trustVercelApp === true &&
+      isClientsDomain(clientsDomain) &&
+      host === `${launchpad.slug}.${clientsDomain}`
+    ) {
+      return;
+    }
     if (!trustsAnySiteHost(deps.siteHosts)) {
       log('uploads: no client site host is trusted (CF_WORKERS_SUBDOMAIN, CLIENTS_DOMAIN)');
       throw new UploadHttpError(503, 'NOT_CONFIGURED', 'Coin uploads are not configured yet.');

@@ -26,6 +26,7 @@ import {
   sha256Hex,
   signedRequest,
   SITE_HOSTS,
+  VERCEL_SITE_HOSTS,
   T0,
   WORKERS_SITE_HOST,
   WORKERS_SUBDOMAIN,
@@ -384,12 +385,56 @@ describe('issue a ticket', () => {
       const SITE_HOST = 'lp-moonpad.vercel.app';
 
       it('accepts the exact host recorded for this launchpad while Vercel is trusted', async () => {
-        const h = harness();
+        const h = harness({ siteHosts: VERCEL_SITE_HOSTS });
         h.store.addLaunchpad({ ...LIVE, siteHost: SITE_HOST });
         const ticket = await h.service.issue('moonpad', signedRequest({ host: SITE_HOST }));
         expect(ticket.uploadId).toMatch(/^[A-Za-z0-9_-]+$/);
         expect([...h.store.tickets.values()][0]?.host).toBe(SITE_HOST);
-        // Only that host: the custom domain is not recorded for it.
+        // Another launchpad's custom domain is still another site.
+        const error = await issueError(
+          h.service.issue('moonpad', signedRequest({ host: `rugpad.${CLIENTS_DOMAIN}` })),
+        );
+        expect([error.status, error.code]).toEqual([403, 'HOST_MISMATCH']);
+      });
+
+      // As before the move to Cloudflare: a Vercel site on its own clients-domain host does not
+      // always get that host recorded.
+      it('accepts the launchpad own <slug>.<CLIENTS_DOMAIN> without a record (Vercel mode only)', async () => {
+        for (const siteHost of [null, SITE_HOST]) {
+          const h = harness({ siteHosts: VERCEL_SITE_HOSTS });
+          h.store.addLaunchpad({ ...LIVE, siteHost });
+          const ticket = await h.service.issue(
+            'moonpad',
+            signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` }),
+          );
+          expect(ticket.uploadId).toMatch(/^[A-Za-z0-9_-]+$/);
+          // Exactly that name: no look-alike, no other launchpad, no other domain.
+          for (const host of [
+            `MOONPAD.${CLIENTS_DOMAIN}`,
+            `moonpad.${CLIENTS_DOMAIN}.`,
+            `moonpad.${CLIENTS_DOMAIN}:443`,
+            `x.moonpad.${CLIENTS_DOMAIN}`,
+            `moonpad.${CLIENTS_DOMAIN}.evil.com`,
+            `rugpad.${CLIENTS_DOMAIN}`,
+            'moonpad.evil.example',
+            WORKERS_SITE_HOST,
+          ]) {
+            const error = await issueError(h.service.issue('moonpad', signedRequest({ host })));
+            expect([error.status, error.code, host]).toEqual([403, 'HOST_MISMATCH', host]);
+          }
+        }
+        // Without CLIENTS_DOMAIN there is no such name to accept.
+        const none = harness({ siteHosts: { ...VERCEL_SITE_HOSTS, clientsDomain: null } });
+        none.store.addLaunchpad({ ...LIVE, siteHost: null });
+        const error = await issueError(
+          none.service.issue('moonpad', signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` })),
+        );
+        expect([error.status, error.code]).toEqual([403, 'HOST_MISMATCH']);
+      });
+
+      it('keeps the exact recorded host rule in Cloudflare mode (Vercel not trusted)', async () => {
+        const h = harness();
+        h.store.addLaunchpad({ ...LIVE, siteHost: null });
         const error = await issueError(
           h.service.issue('moonpad', signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` })),
         );
@@ -417,7 +462,7 @@ describe('issue a ticket', () => {
       });
 
       it('refuses look-alikes and a host recorded for another launchpad', async () => {
-        const h = harness();
+        const h = harness({ siteHosts: VERCEL_SITE_HOSTS });
         h.store.addLaunchpad({ ...LIVE, siteHost: SITE_HOST });
         h.store.addLaunchpad({
           ...LIVE,

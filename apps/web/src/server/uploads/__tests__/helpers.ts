@@ -21,12 +21,17 @@ export const CLIENTS_DOMAIN = 'forge-sites.app';
 export const WORKERS_SUBDOMAIN = 'forgesites';
 /** moonpad's production Worker host on workers.dev. */
 export const WORKERS_SITE_HOST = `lp-moonpad.${WORKERS_SUBDOMAIN}.workers.dev`;
-/** What the tests trust by default: both Cloudflare forms, and Vercel (devnet transition). */
+/**
+ * What the tests trust by default: both Cloudflare forms (Cloudflare hosting: Vercel is not
+ * trusted, the default of FORGE_TRUST_VERCEL_HOSTS once CF_WORKERS_SUBDOMAIN is set).
+ */
 export const SITE_HOSTS: SiteHostTrust = {
   clientsDomain: CLIENTS_DOMAIN,
   workersSubdomain: WORKERS_SUBDOMAIN,
-  trustVercelApp: true,
+  trustVercelApp: false,
 };
+/** Vercel mode (devnet transition, FORGE_TRUST_VERCEL_HOSTS=on): the Cloudflare forms too. */
+export const VERCEL_SITE_HOSTS: SiteHostTrust = { ...SITE_HOSTS, trustVercelApp: true };
 export const ENDPOINT = 'https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com';
 export const BUCKET = 'forge-dev';
 export const PUBLIC_BASE = 'https://pub-0123456789abcdef0123456789abcdef.r2.dev';
