@@ -10,6 +10,7 @@ import {
   jobFields,
   safeAlert,
   say,
+  siteHostingOf,
   StepAbortedError,
   type LaunchpadContext,
   type PipelineDeps,
@@ -140,6 +141,8 @@ export async function runVisualReview(input: VisualReviewInput): Promise<ReviewO
     ...(deps.config.sandboxUid !== undefined ? { uid: deps.config.sandboxUid } : {}),
     ...(deps.config.sandboxGid !== undefined ? { gid: deps.config.sandboxGid } : {}),
   };
+  // A Cloudflare site is a static export: built so, and served so for the capture.
+  const siteTarget: SiteTarget = siteHostingOf(deps) === 'cloudflare' ? 'cloudflare' : 'vercel';
   const discard = (reason: ReviewDiscardReason, detail: Record<string, unknown> = {}) => {
     log.warn(jobFields(job, { reason, ...detail }), 'visual review discarded, first pass kept');
     return { applied: false as const, reason };
@@ -197,7 +200,7 @@ export async function runVisualReview(input: VisualReviewInput): Promise<ReviewO
       workspaceReadOnly: true,
       outputDir: outDir,
       // The script writes its report before this deadline, well before the container's.
-      command: captureCommand(Math.max(10_000, captureTimeoutMs - 45_000)),
+      command: captureCommand(Math.max(10_000, captureTimeoutMs - 45_000), siteTarget),
       env: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
       network: 'none',
       timeoutMs: captureTimeoutMs,
@@ -343,6 +346,7 @@ export async function runVisualReview(input: VisualReviewInput): Promise<ReviewO
       signal,
       install: { timeoutMs: Math.min(BUILD_DEFAULTS.install.timeoutMs, buildLeft) },
       build: { timeoutMs: Math.min(BUILD_DEFAULTS.build.timeoutMs, buildLeft) },
+      ...(siteTarget === 'cloudflare' ? { siteTarget } : {}),
     });
     if (!built.ok) throw new ReviewDiscarded('build_failed', { step: built.failedStep });
     guard(signal);

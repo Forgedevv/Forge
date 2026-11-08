@@ -1,4 +1,4 @@
-import type { BuildFailedStep } from '../sandbox/index.js';
+import type { BuildFailedStep, PackageFailedStep } from '../sandbox/index.js';
 import type { Violation } from '../scan/index.js';
 
 /**
@@ -56,10 +56,24 @@ export class AgentFailedError extends Error {
   }
 }
 
-/** The local install or build of the site failed in the sandbox. */
+/** Last lines of sandbox logs, for `jobs.error` (already redacted by the sandbox). */
+export function logTail(logs: string, lines = 6): string {
+  return logs
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(-lines)
+    .join(' | ')
+    .slice(0, 300);
+}
+
+/**
+ * The local install or build of the site failed in the sandbox, or its packaging for Cloudflare
+ * (steps `worker`, `pages`, `artifacts`).
+ */
 export class SiteBuildError extends Error {
-  readonly step: BuildFailedStep | null;
-  constructor(step: BuildFailedStep | null, detail: string) {
+  readonly step: BuildFailedStep | PackageFailedStep | null;
+  constructor(step: BuildFailedStep | PackageFailedStep | null, detail: string) {
     super(`site build failed at the ${step ?? 'unknown'} step${detail ? `: ${detail}` : ''}`);
     this.name = 'SiteBuildError';
     this.step = step;

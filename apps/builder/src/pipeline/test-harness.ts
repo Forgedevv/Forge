@@ -3,12 +3,13 @@
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { JobRow } from '@forge/shared';
-import { buildSite } from '../sandbox/index.js';
+import { buildSite, packageSite } from '../sandbox/index.js';
 import { scanDiff } from '../scan/index.js';
 import type { AgentConfig } from './agent.js';
 import type { PipelineConfig, PipelineDeps } from './context.js';
 import {
   address,
+  FakeCloudflare,
   FakeGateway,
   FakeGithub,
   FakeRunner,
@@ -51,6 +52,10 @@ export interface Harness {
   deps: PipelineDeps;
   github: FakeGithub;
   vercel: FakeVercel;
+  /** Used when `config.siteHosting` is `cloudflare` (the fake is wired either way). */
+  cloudflare: FakeCloudflare;
+  /** `deploys_paused` as the pipeline reads it (`isPaused`). */
+  flags: { deploysPaused: boolean | Error };
   runner: FakeRunner;
   gateway: FakeGateway;
   signer: FakeSigner;
@@ -66,6 +71,8 @@ export interface Harness {
 export function makeHarness(jobsRoot: string, over: Partial<PipelineConfig> = {}): Harness {
   const github = new FakeGithub();
   const vercel = new FakeVercel();
+  const cloudflare = new FakeCloudflare();
+  const flags: Harness['flags'] = { deploysPaused: false };
   const runner = new FakeRunner(jobsRoot);
   const gateway = new FakeGateway();
   const signer = new FakeSigner();
@@ -75,6 +82,20 @@ export function makeHarness(jobsRoot: string, over: Partial<PipelineConfig> = {}
   const deps: PipelineDeps = {
     github,
     vercel,
+    cloudflare: {
+      client: cloudflare,
+      workersSubdomain: cloudflare.workersSubdomain,
+      get customDomains() {
+        return cloudflare.customDomains;
+      },
+      packageSite,
+      probe: cloudflare.probe,
+      randomBytes: cloudflare.randomBytes,
+    },
+    isPaused: async () => {
+      if (flags.deploysPaused instanceof Error) throw flags.deploysPaused;
+      return flags.deploysPaused;
+    },
     repoSource: github,
     runner,
     buildSite,
@@ -100,7 +121,7 @@ export function makeHarness(jobsRoot: string, over: Partial<PipelineConfig> = {}
     },
     systemPrompt: 'Test system prompt.',
   };
-  return { deps, github, vercel, runner, gateway, signer, store, alerts };
+  return { deps, github, vercel, cloudflare, flags, runner, gateway, signer, store, alerts };
 }
 
 // ---------------------------------------------------------------------------------------------

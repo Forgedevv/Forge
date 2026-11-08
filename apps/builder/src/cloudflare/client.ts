@@ -36,6 +36,7 @@ import {
   cutAnnotations,
   isForgeScriptName,
   isPreviewOf,
+  previewSlugOf,
   siteScript,
   siteSlugOf,
   STUB_ANNOTATIONS,
@@ -99,6 +100,13 @@ export const WORKER_LIMITS = {
 
 /** Name of the assets binding of a site version. */
 export const ASSETS_BINDING = 'ASSETS';
+
+/**
+ * Binding that tells the FORGE site Worker it serves a preview (`X-Robots-Tag: noindex` on its own
+ * responses). FORGE's own: never a site variable (site-env.ts refuses the name), added by this
+ * client to every version of a preview Worker (`pv-*`) and never to a production Worker (`lp-*`).
+ */
+export const SITE_PREVIEW_BINDING = 'FORGE_SITE_PREVIEW';
 
 /** `apiCode` of a refused version: modules above the FORGE size cap. */
 export const SITE_BUNDLE_TOO_LARGE = 'forge_site_bundle_too_large';
@@ -343,7 +351,9 @@ export interface CloudflareClient {
   /** Manifest, session and buckets (assets.ts); returns the completion JWT of the version. */
   uploadAssets(name: string, files: readonly AssetFile[]): Promise<UploadedAssets>;
   /**
-   * Uploads a new version (never deployed by this call). Refused before any request: modules
+   * Uploads a new version (never deployed by this call). A preview Worker's version also gets the
+   * `FORGE_SITE_PREVIEW=1` binding (`SITE_PREVIEW_BINDING`), a production Worker's never. Refused
+   * before any request: modules
    * above the size cap (`SITE_BUNDLE_TOO_LARGE`), a module type other than ES module or wasm, a
    * forbidden binding, an invalid annotation or assets configuration. A version whose startup
    * time is above the cap is refused after the upload (`SITE_STARTUP_TOO_SLOW`): it exists but
@@ -916,6 +926,10 @@ export function createCloudflareClient(opts: CloudflareClientOptions): Cloudflar
       throw cfError('invalid_input', 'invalid compatibility flag');
     }
     const bindings: Array<Record<string, string>> = checkBindings(input.bindings ?? []);
+    if (previewSlugOf(name) !== null) {
+      // Decided by the Worker name, never by the caller.
+      bindings.push({ type: 'plain_text', name: SITE_PREVIEW_BINDING, text: '1' });
+    }
     let assets: Record<string, unknown> | undefined;
     if (input.assets !== undefined) {
       if (typeof input.assets.jwt !== 'string' || input.assets.jwt.length < 8) {

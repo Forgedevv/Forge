@@ -11,6 +11,7 @@ import {
   safeAlert,
   say,
   syncProjectEnv,
+  vercelOf,
   type PipelineDeps,
 } from './context.js';
 import { PipelineError, PolicyViolationError } from './errors.js';
@@ -63,8 +64,9 @@ export async function runDeployStep(
   const headSha = await deps.github.getBranchHead(repo.name, branch);
   if (headSha === null) throw new PipelineError('the job branch does not exist');
 
+  const vercel = vercelOf(deps);
   guard(signal);
-  const { project } = await deps.vercel.ensureProject({ slug: spec.slug });
+  const { project } = await vercel.ensureProject({ slug: spec.slug });
   if (!project.gitDeploymentsDisabled) {
     throw new PipelineError('git-triggered deployments are not disabled on the Vercel project');
   }
@@ -223,7 +225,7 @@ export async function runDeployStep(
   // (vercel.ts): the production domains only move with the promotion, after the re-read below.
   await syncProjectEnv(deps, signal, project.id, spec.slug, poolConfigKeys(released.onchain));
   guard(signal);
-  const deployment = await deps.vercel.createDeployment({
+  const deployment = await vercel.createDeployment({
     project: { id: project.id, name: project.name },
     repo: repo.name,
     ref: repo.defaultBranch,
@@ -232,7 +234,7 @@ export async function runDeployStep(
   });
   let ready: VercelDeployment;
   try {
-    ready = await deps.vercel.waitForDeployment(deployment.id, {
+    ready = await vercel.waitForDeployment(deployment.id, {
       timeoutMs: deps.config.deploymentTimeoutMs,
     });
   } catch (err) {
@@ -253,13 +255,13 @@ export async function runDeployStep(
   // right before production changes (loadLaunchpad refuses a disabled launchpad).
   const current = await loadLaunchpad(deps, job);
   guard(signal);
-  await deps.vercel.promoteToProduction(project.id, ready.id, {
+  await vercel.promoteToProduction(project.id, ready.id, {
     timeoutMs: deps.config.promotionTimeoutMs,
   });
 
   await say(jobCtx, STEP_EVENTS.connectDomain);
   guard(signal);
-  const domain = await deps.vercel.attachSubdomain(project.id, spec.slug);
+  const domain = await vercel.attachSubdomain(project.id, spec.slug);
   if (!domain.verified) {
     await safeAlert(
       deps,
@@ -276,7 +278,7 @@ export async function runDeployStep(
   // deployment (site-host.ts). Recorded on every release, so a re-run writes the same value and a
   // host that no longer serves the site is dropped. A verified subdomain wins without waiting;
   // otherwise the aliases get a short while to reach the promoted deployment.
-  const productionHosts = await deps.vercel.listProductionHosts(project.id, ready.id, {
+  const productionHosts = await vercel.listProductionHosts(project.id, ready.id, {
     timeoutMs: domain.verified ? 0 : Math.min(SITE_HOST_WAIT_MS, deps.config.promotionTimeoutMs),
   });
   const siteHost = chooseSiteHost({
@@ -343,7 +345,7 @@ async function approvedPreviewCommit(
   if (url === null || !PREVIEW_URL_RE.test(url)) {
     throw new PipelineError('the job has no preview deployment: nothing was approved');
   }
-  const preview = await deps.vercel.getDeployment(url);
+  const preview = await vercelOf(deps).getDeployment(url);
   if (preview.projectId === undefined) {
     throw new PipelineError('the preview deployment does not report its Vercel project');
   }

@@ -12,6 +12,7 @@ import {
   isCloudflareError,
   SITE_BUNDLE_TOO_LARGE,
   SITE_COMPATIBILITY_FLAGS,
+  SITE_PREVIEW_BINDING,
   SITE_STARTUP_TOO_SLOW,
   type CloudflareClientOptions,
   type VersionInput,
@@ -731,6 +732,7 @@ describe('versions', () => {
       compatibility_flags: [...SITE_COMPATIBILITY_FLAGS],
       bindings: [
         ...siteWorkerBindings(vars).map((b) => ({ type: b.type, name: b.name, text: b.text })),
+        { type: 'plain_text', name: SITE_PREVIEW_BINDING, text: '1' },
         { type: 'assets', name: ASSETS_BINDING },
       ],
       annotations: jobAnnotations(JOB, SHA),
@@ -748,6 +750,34 @@ describe('versions', () => {
     const form = await formOf(call);
     expect((form.get('index.js') as File).type).toBe('application/javascript+module');
     expect((form.get('chunk.wasm') as File).type).toBe('application/wasm');
+  });
+
+  it('marks a preview Worker version as a preview, and never a production one', async () => {
+    const { client, stub } = make([
+      {
+        method: 'POST',
+        path: /\/workers\/scripts\/(?:lp-moon|pv-moon-abcdefgh2345)\/versions$/,
+        handler: () => ok({ id: VERSION, number: 1, startup_time_ms: 5 }),
+      },
+    ]);
+    await client.uploadVersion('lp-moon', siteVersion());
+    await client.uploadVersion('pv-moon-abcdefgh2345', siteVersion());
+    const [prod, preview] = await Promise.all(stub.calls.map((c) => metadataOf(c)));
+    const names = (m: Record<string, unknown>) =>
+      (m.bindings as Array<{ name: string }>).map((b) => b.name);
+    expect(names(prod!)).not.toContain(SITE_PREVIEW_BINDING);
+    expect(names(preview!)).toContain(SITE_PREVIEW_BINDING);
+    // The caller can never set it, on either kind of Worker.
+    const forged = [
+      ...siteVersion().bindings!,
+      { type: 'plain_text' as const, name: SITE_PREVIEW_BINDING, text: '1' },
+    ];
+    for (const name of ['lp-moon', 'pv-moon-abcdefgh2345']) {
+      await expect(
+        client.uploadVersion(name, siteVersion({ bindings: forged })),
+      ).rejects.toMatchObject({ kind: 'invalid_input' });
+    }
+    expect(stub.calls).toHaveLength(2);
   });
 
   it('refuses forbidden, unknown, mistyped and duplicate bindings before any request', async () => {
