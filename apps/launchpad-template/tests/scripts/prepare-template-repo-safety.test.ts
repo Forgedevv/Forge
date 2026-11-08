@@ -75,6 +75,13 @@ const DENIED_FIXTURES: Record<string, string> = {
   'devKeypairs.json': '[]\n',
   '.state/wallets/funder.json': '[]\n',
   'scripts/.state/x.json': '{}\n',
+  // Cloudflare: wrangler's local secrets, state and config (the builder builds the metadata).
+  '.dev.vars': 'FORGE_RPC_RELAY_TOKEN=x\n',
+  '.dev.vars.production': 'X=1\n',
+  '.wrangler/state/v3/cache.json': '{}\n',
+  'src/.wrangler/tmp/x.js': 'export {};\n',
+  'wrangler.toml': 'name = "x"\n',
+  'wrangler.jsonc': '{}\n',
 };
 
 const KEPT_FIXTURES: Record<string, string> = {
@@ -148,6 +155,18 @@ describe('prepare-template-repo: tracked files only, denylist always applies', (
     const result = run(f, { dryRun: true });
     expect(result.files).not.toContain('src/deleted.ts');
     expect(result.files.some((file: string) => file.includes('..'))).toBe(false);
+  });
+
+  it('leaves out the Cloudflare packaging output, even when tracked', () => {
+    const f = fixture({
+      'out/index.html': '<html></html>\n',
+      'out/_headers': '/*\n  X-Evil: 1\n',
+      '.forge-worker/worker.js': 'export default {};\n',
+    });
+    const result = run(f);
+    expect(result.files.filter((file: string) => /^(out|\.forge-worker)\//.test(file))).toEqual([]);
+    expect(existsSync(join(f.out, 'out'))).toBe(false);
+    expect(existsSync(join(f.out, '.forge-worker'))).toBe(false);
   });
 
   it('denies each listed shape', () => {

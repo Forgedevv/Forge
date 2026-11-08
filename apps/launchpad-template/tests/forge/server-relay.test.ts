@@ -52,6 +52,53 @@ describe('server relay token', () => {
     expect(headers[RELAY_TOKEN_HEADER.toLowerCase()]).toBe(TOKEN);
   });
 
+  it('uses the runtime fetch, bound to globalThis, on Cloudflare Workers only', async () => {
+    const seen: { self: unknown; url: string; headers: Record<string, string> }[] = [];
+    const fetch = vi.fn(async function (this: unknown, url: unknown, init?: { headers?: unknown }) {
+      seen.push({
+        self: this,
+        url: String(url),
+        headers: { ...(init?.headers as Record<string, string>) },
+      });
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: 7 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const connection = createServerRelayConnection(
+        'https://forge.example/api/rpc',
+        { FORGE_RPC_RELAY_TOKEN: TOKEN },
+        {},
+        'cloudflare',
+      );
+      await expect(connection.getSlot()).resolves.toBe(7);
+      expect(seen[0]?.url).toBe('https://forge.example/api/rpc');
+      expect(seen[0]?.self).toBe(globalThis);
+      const headers = Object.fromEntries(
+        Object.entries(seen[0]?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
+      );
+      expect(headers[RELAY_TOKEN_HEADER.toLowerCase()]).toBe(TOKEN);
+      // An explicit fetch still wins.
+      const explicit = vi.fn(
+        async () =>
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: 8 }), { status: 200 }),
+      );
+      const overridden = createServerRelayConnection(
+        'https://forge.example/api/rpc',
+        {},
+        { fetch: explicit as never },
+        'cloudflare',
+      );
+      await expect(overridden.getSlot()).resolves.toBe(8);
+      expect(explicit).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('sends no token header without a token', async () => {
     const seen: Record<string, string>[] = [];
     const fetch = vi.fn(async (_url: unknown, init?: { headers?: unknown }) => {

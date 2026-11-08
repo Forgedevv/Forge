@@ -22,7 +22,7 @@ Forked from the `fun-launch` scaffold of [MeteoraAg/meteora-invent](https://gith
 | `src/components/`, `src/pages/` | free | UI. They import from `src/forge` for anything dynamic. `src/components/AppShell.tsx` holds the global layout and design. |
 | `src/pages/creator-fees.tsx`, `src/forge/pages/` | LOCKED | Creator fee claim page (`/creator-fees`), a one-line re-export of the locked page. |
 | `src/pages/_app.tsx`, `src/pages/_document.tsx` | LOCKED | App entry: FORGE providers, the mode gate (`src/forge/ModeGate.tsx`) and the free-zone `AppShell`. |
-| `src/pages/api/` | server | `upload` only (coin preparation). It answers 503 unless the site is `live`. |
+| `src/pages/api/` | server, LOCKED | `coins` (on-chain coin data) and `upload` (coin preparation). They answer 503 unless the site is `live`. On Cloudflare they run in the FORGE site Worker (`src/forge/worker/`). |
 | `scripts/` | monorepo only | `prepare-template-repo.mjs` (not part of the template repository). |
 
 ## Modes
@@ -34,7 +34,49 @@ provider, no RPC, no Jupiter script) and the API route answers 503.
 
 ## Scripts
 
-`pnpm dev`, `pnpm build`, `pnpm typecheck`, `pnpm test`, `pnpm lint`.
+`pnpm dev`, `pnpm build`, `pnpm typecheck`, `pnpm test`, `pnpm lint`, and for Cloudflare:
+`pnpm build:worker` (the FORGE site Worker bundle) and `pnpm build:cloudflare` (the Worker bundle,
+then the static export of the pages). See "Hosting".
+
+## Hosting
+
+Sites move from Vercel to Cloudflare Workers (design B: a static export of the pages and a small
+Worker written by FORGE). Until the Vercel host is removed (CF-15), both builds work:
+
+- **Vercel** (`pnpm build`, unchanged): `next build` with server output; Next serves the pages and
+  the two API routes and applies the security headers (`src/forge/next-config.ts`, `headers()`).
+- **Cloudflare** (`FORGE_SITE_TARGET=cloudflare`): the packaging runs offline, without wrangler:
+  1. `node src/forge/worker/build.mjs worker`: esbuild bundles `src/forge/worker/index.ts` into
+     `.forge-worker/worker.js`, one ES module. The bundle may only hold `src/forge/`,
+     `src/pages/api/`, `forge.config.json` and installed packages (checked on every build), imports
+     only Node.js modules Workers provides, and inlines nothing from the environment or a `.env`
+     file. No site code runs during this step.
+  2. `node src/forge/worker/build.mjs pages`: `next build` with `output: 'export'` into `out/`
+     (images not optimised, no `headers()`, API routes not exported). `/token/[tokenId]` is exported
+     as one shell page that reads the mint in the browser. A page that needs a server
+     (`getServerSideProps`) fails this build. This step runs the site's code (prerendering): the
+     Worker bundle must come from step 1 run where step 2 could not touch it.
+
+  Each step prints one summary line (`forge-worker {...}`, `forge-pages {...}`: files, bytes).
+  FORGE uploads `out/` as the Worker's static assets and `worker.js` as its module. The version
+  metadata is built by the FORGE builder, never read from the repository: compatibility flags
+  `nodejs_compat` (required) and `global_fetch_strictly_public`, the `ASSETS` assets binding with
+  `run_worker_first: ["/api/*"]`, the security headers of the assets (`_headers` rules from
+  `siteHeadersFile` of `@forge/shared`), and the site variables as `plain_text` bindings (the
+  relay token as `secret_text`). `FORGE_SITE_PREVIEW=1` on a preview Worker adds `noindex`.
+
+The FORGE site Worker (`src/forge/worker/site-worker.ts`) only sees what is not an asset:
+`/api/coins` and `/api/upload` (the handlers of `src/pages/api/`, unchanged, behind a small
+`Request`/`Response` adapter), `/token/<mint>` (the coin page shell), other `/api` paths (404) and
+missing pages (the exported 404 page). Every response carries the same security headers as the
+assets. `GET /api/coins` answers are kept in the Cloudflare cache for their `s-maxage`.
+
+Client IP behind Workers: `cf-connecting-ip` only (IPv6 by /64). Cloudflare passes
+`x-forwarded-for`, `true-client-ip` and the like through as the client wrote them; the Worker drops
+them before the handlers run. The per-IP limits of `/api/upload` live in memory and are best
+effort (each Workers isolate counts on its own); FORGE enforces the real limits behind the route,
+keyed by the site's server token. All Workers reach FORGE from one shared Cloudflare address, so
+the token, not the IP, identifies a site's server.
 
 ## Money logic
 
@@ -83,8 +125,9 @@ no code of the site can pass other ones. The site only trades the coins of its o
 Two server routes. `GET /api/coins` serves this launchpad's coins read on-chain (lists, or one
 coin with `?mint=`) in the Jupiter data API shape: the fallback when the data API is down, and the
 only coin data source on devnet (contract in `src/forge/data/onchain/handler.ts`). It reads the
-chain through the FORGE RPC relay with the server token, caches its answers (CDN `s-maxage`) and
-answers empty data when no relay is set.
+chain through the FORGE RPC relay with the server token, caches its answers (`s-maxage`: the CDN
+on Vercel, the Cloudflare cache through the site Worker on Workers) and answers empty data when no
+relay is set.
 
 `POST /api/upload` (coin preparation) holds no storage key and sends nothing to the chain:
 
@@ -121,7 +164,13 @@ The output differs from this folder as follows:
   against the core it was tested with;
 - there is no `.npmrc` (`--registry` and `--scope` are refused): no registry setting and no token;
 - `vercel.json` contains `{ "git": { "deploymentEnabled": false } }`, so a push to the template
-  repository never deploys it;
+  repository never deploys it (kept until the Vercel host is removed, CF-15);
+- what FORGE needs to package the site for Cloudflare is always there (`src/forge/worker/`,
+  `src/forge/next-config.ts`, the `build:worker` and `build:cloudflare` scripts, an exact `esbuild`
+  dev dependency): the script fails otherwise. Build output (`out/`, `.forge-worker/`), wrangler
+  state and config (`.wrangler/`, `wrangler.toml|json|jsonc`) and local Worker secrets
+  (`.dev.vars*`) never reach it, like every `.env*` file but `.env.example`. `.gitignore` keeps
+  them out of the repository too;
 - `tsconfig.json` no longer extends the monorepo base, and `typescript` is added to the dev
   dependencies;
 - tests, test tooling (`vitest`, Testing Library, `jsdom`), the monorepo lint config, test mocks and
