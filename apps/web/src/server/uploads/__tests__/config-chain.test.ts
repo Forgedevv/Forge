@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { ChainReadError, createRpcMintChecker } from '../chain';
-import { readClientsDomain, readR2Options, UploadConfigError } from '../config';
+import { readR2Options, readSiteHosts, UploadConfigError } from '../config';
 
 const R2_ENV = {
   R2_ACCOUNT_ID: '0123456789abcdef0123456789abcdef',
@@ -49,11 +49,28 @@ describe('upload configuration', () => {
     );
   });
 
-  it('reads CLIENTS_DOMAIN', () => {
-    expect(readClientsDomain({})).toBeNull();
-    expect(readClientsDomain({ CLIENTS_DOMAIN: ' Forge-Sites.App ' })).toBe('forge-sites.app');
-    expect(() => readClientsDomain({ CLIENTS_DOMAIN: 'https://forge-sites.app' })).toThrow(
-      UploadConfigError,
+  it('reads the trusted site hosts, naming the variable at fault', () => {
+    expect(readSiteHosts({})).toEqual({
+      clientsDomain: null,
+      workersSubdomain: null,
+      trustVercelApp: true,
+    });
+    expect(
+      readSiteHosts({ CLIENTS_DOMAIN: ' Forge-Sites.App ', CF_WORKERS_SUBDOMAIN: 'forgesites' }),
+    ).toMatchObject({ clientsDomain: 'forge-sites.app', workersSubdomain: 'forgesites' });
+    const variablesOf = (env: Record<string, string>) => {
+      try {
+        readSiteHosts(env);
+      } catch (error) {
+        expect(error).toBeInstanceOf(UploadConfigError);
+        return (error as UploadConfigError).variables;
+      }
+      return [];
+    };
+    expect(variablesOf({ CLIENTS_DOMAIN: 'https://forge-sites.app' })).toEqual(['CLIENTS_DOMAIN']);
+    expect(variablesOf({ CF_WORKERS_SUBDOMAIN: 'a.b' })).toEqual(['CF_WORKERS_SUBDOMAIN']);
+    expect(variablesOf({ SOLANA_CLUSTER: 'mainnet-beta', FORGE_TRUST_VERCEL_HOSTS: 'on' })).toEqual(
+      ['FORGE_TRUST_VERCEL_HOSTS'],
     );
   });
 });

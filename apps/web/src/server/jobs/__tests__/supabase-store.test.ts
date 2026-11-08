@@ -418,4 +418,29 @@ describe('readRoutesConfig', () => {
       'sites.example.com',
     );
   });
+
+  it('reads the trusted site hosts of the dashboard links (CF-03)', () => {
+    expect(readRoutesConfig({ ...base, CF_WORKERS_SUBDOMAIN: 'forgesites' }).siteHosts).toEqual({
+      clientsDomain: null,
+      workersSubdomain: 'forgesites',
+      trustVercelApp: true,
+    });
+    expect(() => readRoutesConfig({ ...base, CF_WORKERS_SUBDOMAIN: 'a.b' })).toThrow(
+      /CF_WORKERS_SUBDOMAIN/,
+    );
+    expect(() => readRoutesConfig({ ...base, CLIENTS_DOMAIN: 'sites.workers.dev' })).toThrow(
+      /CLIENTS_DOMAIN/,
+    );
+    const mainnet = {
+      ...base,
+      SOLANA_CLUSTER: 'mainnet-beta',
+      RPC_URL: 'https://mainnet.helius-rpc.com/?api-key=x',
+    };
+    expect(() => readRoutesConfig({ ...mainnet, FORGE_TRUST_VERCEL_HOSTS: 'on' })).toThrow(
+      /FORGE_TRUST_VERCEL_HOSTS=on is refused on mainnet-beta/,
+    );
+    expect(
+      readRoutesConfig({ ...mainnet, CF_WORKERS_SUBDOMAIN: 'forgesites' }).siteHosts,
+    ).toMatchObject({ trustVercelApp: false });
+  });
 });

@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { readSiteHostTrustLenient } from '../site-hosts';
 import { createCoinMetaHandler, type CoinMetaSource } from './handler';
 import { CoinMetaReadError, createSupabaseCoinMetaSource } from './supabase-source';
 
@@ -6,8 +7,10 @@ import { CoinMetaReadError, createSupabaseCoinMetaSource } from './supabase-sour
  * Production wiring of GET /api/coin-meta/:slug, built from the environment at the first request
  * (a build without secrets succeeds):
  * - SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY: launchpad reads;
- * - CLIENTS_DOMAIN (optional): `external_url` = https://<slug>.<CLIENTS_DOMAIN>, unless the
- *   launchpad has a recorded `site_host` (then https://<site_host>, with or without the variable).
+ * - CLIENTS_DOMAIN, CF_WORKERS_SUBDOMAIN, FORGE_TRUST_VERCEL_HOSTS (optional, site-hosts.ts):
+ *   `external_url` = https://<site_host> when the launchpad has a recorded `site_host` that is
+ *   trusted, else https://<slug>.<CLIENTS_DOMAIN>. Read leniently: this public route never fails
+ *   on them, an invalid or refused value is dropped (fail closed: fewer links, never a wrong one).
  * Log lines name variables and error names, never values or database messages.
  */
 
@@ -18,14 +21,6 @@ export class CoinMetaConfigError extends Error {
     super(message);
     this.name = 'CoinMetaConfigError';
   }
-}
-
-const HOST_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-
-/** CLIENTS_DOMAIN as a lowercase host name; an invalid value is ignored (no external_url). */
-export function readClientsDomain(env: Env): string | null {
-  const value = env.CLIENTS_DOMAIN?.trim().toLowerCase();
-  return value && HOST_RE.test(value) ? value : null;
 }
 
 export function readSupabaseEnv(env: Env): { url: string; serviceRoleKey: string } {
@@ -51,7 +46,7 @@ export function handleCoinMeta(slug: string): Promise<Response> {
       );
       return source;
     },
-    clientsDomain: () => readClientsDomain(process.env),
+    siteHosts: () => readSiteHostTrustLenient(process.env),
     onError: (event, error) => {
       console.error(
         JSON.stringify({

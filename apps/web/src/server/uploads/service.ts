@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { trustedSiteHost } from '@forge/shared';
+import { trustedSiteHost, type SiteHostTrust } from '@forge/shared';
 import { isCanonicalPublicKey } from '../auth/base58';
+import { trustsAnySiteHost } from '../site-hosts';
 import { ChainReadError, type MintChecker } from './chain';
 import {
   COMPLETE_WINDOW_SECONDS,
@@ -42,8 +43,8 @@ import { UploadStoreError, type LaunchpadRef, type TicketRecord, type UploadStor
  * Issue:    strict body (optional `coin.twitter`, canonical X link only) -> fresh `issuedAt` ->
  *           ed25519 signature over the exact v1 message (X link line included when present) ->
  *           per-instance wallet limit -> launchpad (slug or uuid) is the token's and live ->
- *           `auth.host` is the launchpad's domain (`<slug>.<CLIENTS_DOMAIN>`) or its recorded
- *           `site_host`, exactly -> `(wallet, nonce)` already seen? identical
+ *           `auth.host` is exactly the launchpad's recorded `site_host`, when trusted
+ *           (trustedSiteHost) -> `(wallet, nonce)` already seen? identical
  *           body: same ticket, other body: 409 -> durable limits per wallet and per launchpad ->
  *           mint never used (tickets, launchpad coins, on-chain account) -> ticket stored (unique
  *           constraints decide races) -> presigned write-once PUT to the staging key, size signed.
@@ -65,10 +66,11 @@ export interface UploadServiceDeps {
   store: UploadStore;
   storage: ObjectStorage;
   /**
-   * Client sites are served at `<slug>.<clientsDomain>` (and at their recorded `site_host`). Null:
-   * only recorded site hosts, and local hosts (if allowed).
+   * Which recorded site hosts are trusted (site-hosts.ts): `<slug>.<CLIENTS_DOMAIN>`,
+   * `lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev`, and `<one label>.vercel.app` while
+   * FORGE_TRUST_VERCEL_HOSTS is on. Trusting nothing refuses every upload (503 NOT_CONFIGURED).
    */
-  clientsDomain: string | null;
+  siteHosts: SiteHostTrust;
   /** Accept `localhost`/`127.0.0.1` hosts (never in production). */
   allowLocalHosts?: boolean;
   /** Null skips the on-chain freshness check of the mint. */
@@ -210,27 +212,28 @@ export function createUploadService(deps: UploadServiceDeps): UploadService {
   }
 
   /**
-   * `auth.host` must be a host of THIS launchpad's site: `<slug>.<CLIENTS_DOMAIN>`, or exactly the
-   * production host the builder recorded for it (`site_host`, read from the Vercel API for its own
-   * project), when it is one the builder records (trustedSiteHost: `<one label>.vercel.app` or the
-   * launchpad's own subdomain). Never a pattern: a look-alike `*.vercel.app` name of another
-   * project is refused.
+   * `auth.host` must be exactly the host the builder recorded for THIS launchpad's site
+   * (`launchpads.site_host`, written when the site went live), and only when that host is one the
+   * launchpad may have (trustedSiteHost): `lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev`,
+   * `<slug>.<CLIENTS_DOMAIN>`, or its `*.vercel.app` alias while FORGE_TRUST_VERCEL_HOSTS is on.
+   * The wallet signed the host of the page it used (the request URL host of the site), so a
+   * signature made on any other host (a preview, another launchpad's site, a look-alike, a domain
+   * the builder never confirmed for this launchpad) is refused. Never a pattern, never a host
+   * derived without the record.
    */
   function checkHost(host: string, launchpad: LaunchpadRef): void {
     if (deps.allowLocalHosts && LOCAL_HOST.test(host)) return;
-    const recorded = trustedSiteHost(launchpad.siteHost, launchpad.slug, deps.clientsDomain);
+    const recorded = trustedSiteHost(launchpad.siteHost, launchpad.slug, deps.siteHosts);
     if (recorded !== null && host === recorded) return;
-    if (!deps.clientsDomain && recorded === null) {
-      log('uploads: CLIENTS_DOMAIN is not set, no client site host can be accepted');
+    if (!trustsAnySiteHost(deps.siteHosts)) {
+      log('uploads: no client site host is trusted (CF_WORKERS_SUBDOMAIN, CLIENTS_DOMAIN)');
       throw new UploadHttpError(503, 'NOT_CONFIGURED', 'Coin uploads are not configured yet.');
     }
-    if (!deps.clientsDomain || host !== `${launchpad.slug}.${deps.clientsDomain}`) {
-      throw new UploadHttpError(
-        403,
-        'HOST_MISMATCH',
-        'This signed request was made for another site.',
-      );
-    }
+    throw new UploadHttpError(
+      403,
+      'HOST_MISMATCH',
+      'This signed request was made for another site.',
+    );
   }
 
   function toTicket(ticket: TicketRecord): UploadTicket {

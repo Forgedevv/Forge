@@ -25,7 +25,10 @@ import {
   putImage,
   sha256Hex,
   signedRequest,
+  SITE_HOSTS,
   T0,
+  WORKERS_SITE_HOST,
+  WORKERS_SUBDOMAIN,
   type Harness,
 } from './helpers';
 
@@ -172,7 +175,7 @@ describe('issue a ticket', () => {
           delete: async () => undefined,
           publicUrl: (key) => `${PUBLIC_BASE}/${key}`,
         },
-        clientsDomain: CLIENTS_DOMAIN,
+        siteHosts: SITE_HOSTS,
         mintChecker: null,
         now: () => h.clock.now,
       });
@@ -258,16 +261,27 @@ describe('issue a ticket', () => {
   });
 
   describe('launchpad and host', () => {
-    it('accepts only the launchpad domain as the signed host (403 HOST_MISMATCH)', async () => {
+    const RUGPAD_ID = '00000000-0000-4000-8000-000000000002';
+    const NO_TRUST = { clientsDomain: null, workersSubdomain: null, trustVercelApp: false };
+
+    it('accepts exactly the recorded site host as the signed host (403 HOST_MISMATCH)', async () => {
       const h = harness();
-      h.store.addLaunchpad({ ...LIVE, id: '00000000-0000-4000-8000-000000000002', slug: 'rugpad' });
+      h.store.addLaunchpad({
+        ...LIVE,
+        id: RUGPAD_ID,
+        slug: 'rugpad',
+        siteHost: `rugpad.${CLIENTS_DOMAIN}`,
+      });
       for (const host of [
         `rugpad.${CLIENTS_DOMAIN}`,
         `MOONPAD.${CLIENTS_DOMAIN}`,
         `moonpad.${CLIENTS_DOMAIN}:443`,
         `moonpad.${CLIENTS_DOMAIN}.evil.com`,
+        `moonpad.${CLIENTS_DOMAIN}.`,
         `evil.moonpad.${CLIENTS_DOMAIN}`,
         'moonpad.vercel.app',
+        // moonpad's own workers.dev name, but the host recorded for it is its custom domain.
+        WORKERS_SITE_HOST,
         'localhost:3000',
       ]) {
         const error = await issueError(h.service.issue('moonpad', signedRequest({ host })));
@@ -277,25 +291,125 @@ describe('issue a ticket', () => {
       await h.service.issue('rugpad', signedRequest({ host: `rugpad.${CLIENTS_DOMAIN}` }));
     });
 
-    describe('recorded site host (launchpads.site_host)', () => {
-      const SITE_HOST = 'lp-moonpad.vercel.app';
-      const OTHER_ID = '00000000-0000-4000-8000-000000000002';
+    // The wallet signed the host of the page it used: only the host the builder recorded for the
+    // launchpad counts, never one derived from the slug (a domain never confirmed for it).
+    it('accepts no host before the builder recorded one', async () => {
+      const h = harness();
+      h.store.addLaunchpad({ ...LIVE, siteHost: null });
+      for (const host of [`moonpad.${CLIENTS_DOMAIN}`, WORKERS_SITE_HOST]) {
+        const error = await issueError(h.service.issue('moonpad', signedRequest({ host })));
+        expect([error.status, error.code, host]).toEqual([403, 'HOST_MISMATCH', host]);
+      }
+      expect(h.store.tickets.size).toBe(0);
+    });
 
-      it('accepts the exact host recorded for this launchpad', async () => {
+    describe('Cloudflare Workers host (lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev)', () => {
+      it('accepts the exact workers.dev host recorded for this launchpad', async () => {
+        const h = harness();
+        h.store.addLaunchpad({ ...LIVE, siteHost: WORKERS_SITE_HOST });
+        const ticket = await h.service.issue('moonpad', signedRequest({ host: WORKERS_SITE_HOST }));
+        expect(ticket.uploadId).toMatch(/^[A-Za-z0-9_-]+$/);
+        expect([...h.store.tickets.values()][0]?.host).toBe(WORKERS_SITE_HOST);
+        // The custom domain, not recorded for it, is another site.
+        const error = await issueError(
+          h.service.issue('moonpad', signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` })),
+        );
+        expect([error.status, error.code]).toEqual([403, 'HOST_MISMATCH']);
+      });
+
+      it('refuses another subdomain, another launchpad, a preview and look-alikes', async () => {
+        const h = harness();
+        h.store.addLaunchpad({ ...LIVE, siteHost: WORKERS_SITE_HOST });
+        h.store.addLaunchpad({
+          ...LIVE,
+          id: RUGPAD_ID,
+          slug: 'rugpad',
+          siteHost: `lp-rugpad.${WORKERS_SUBDOMAIN}.workers.dev`,
+        });
+        for (const host of [
+          'lp-moonpad.othersub.workers.dev',
+          `lp-rugpad.${WORKERS_SUBDOMAIN}.workers.dev`,
+          `pv-moonpad-abcdefghijkl.${WORKERS_SUBDOMAIN}.workers.dev`,
+          `lp-moonpad-evil.${WORKERS_SUBDOMAIN}.workers.dev`,
+          `moonpad.${WORKERS_SUBDOMAIN}.workers.dev`,
+          `x.lp-moonpad.${WORKERS_SUBDOMAIN}.workers.dev`,
+          `${WORKERS_SUBDOMAIN}.workers.dev`,
+          `${WORKERS_SITE_HOST}.evil.com`,
+          WORKERS_SITE_HOST.toUpperCase(),
+          `${WORKERS_SITE_HOST}:443`,
+          `${WORKERS_SITE_HOST}.`,
+        ]) {
+          const error = await issueError(h.service.issue('moonpad', signedRequest({ host })));
+          expect([error.status, error.code, host]).toEqual([403, 'HOST_MISMATCH', host]);
+        }
+        // moonpad's host is refused for rugpad, which accepts its own.
+        const error = await issueError(
+          h.service.issue('rugpad', signedRequest({ host: WORKERS_SITE_HOST })),
+        );
+        expect([error.status, error.code]).toEqual([403, 'HOST_MISMATCH']);
+        await h.service.issue(
+          'rugpad',
+          signedRequest({ host: `lp-rugpad.${WORKERS_SUBDOMAIN}.workers.dev` }),
+        );
+      });
+
+      it('ignores a recorded workers.dev host on another subdomain or of another launchpad', async () => {
+        for (const siteHost of [
+          'lp-moonpad.othersub.workers.dev',
+          `lp-rugpad.${WORKERS_SUBDOMAIN}.workers.dev`,
+          `pv-moonpad-abcdefghijkl.${WORKERS_SUBDOMAIN}.workers.dev`,
+        ]) {
+          const h = harness();
+          h.store.addLaunchpad({ ...LIVE, siteHost });
+          const error = await issueError(
+            h.service.issue('moonpad', signedRequest({ host: siteHost })),
+          );
+          expect([error.status, error.code, siteHost]).toEqual([403, 'HOST_MISMATCH', siteHost]);
+        }
+      });
+
+      it('trusts no workers.dev host without CF_WORKERS_SUBDOMAIN, or under another one', async () => {
+        for (const workersSubdomain of [null, 'othersub']) {
+          const h = harness({ siteHosts: { ...SITE_HOSTS, workersSubdomain } });
+          h.store.addLaunchpad({ ...LIVE, siteHost: WORKERS_SITE_HOST });
+          const error = await issueError(
+            h.service.issue('moonpad', signedRequest({ host: WORKERS_SITE_HOST })),
+          );
+          expect([error.status, error.code]).toEqual([403, 'HOST_MISMATCH']);
+        }
+      });
+    });
+
+    describe('recorded Vercel host (devnet transition, FORGE_TRUST_VERCEL_HOSTS)', () => {
+      const SITE_HOST = 'lp-moonpad.vercel.app';
+
+      it('accepts the exact host recorded for this launchpad while Vercel is trusted', async () => {
         const h = harness();
         h.store.addLaunchpad({ ...LIVE, siteHost: SITE_HOST });
         const ticket = await h.service.issue('moonpad', signedRequest({ host: SITE_HOST }));
         expect(ticket.uploadId).toMatch(/^[A-Za-z0-9_-]+$/);
         expect([...h.store.tickets.values()][0]?.host).toBe(SITE_HOST);
-        // The subdomain keeps working next to it.
-        await h.service.issue('moonpad', signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` }));
+        // Only that host: the custom domain is not recorded for it.
+        const error = await issueError(
+          h.service.issue('moonpad', signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` })),
+        );
+        expect([error.status, error.code]).toEqual([403, 'HOST_MISMATCH']);
       });
 
-      it('works without CLIENTS_DOMAIN (devnet beta)', async () => {
-        const h = harness({ clientsDomain: null });
+      it('refuses it once Vercel is no longer trusted (flag off, always on mainnet)', async () => {
+        const h = harness({ siteHosts: { ...SITE_HOSTS, trustVercelApp: false } });
+        h.store.addLaunchpad({ ...LIVE, siteHost: SITE_HOST });
+        const error = await issueError(
+          h.service.issue('moonpad', signedRequest({ host: SITE_HOST })),
+        );
+        expect([error.status, error.code]).toEqual([403, 'HOST_MISMATCH']);
+      });
+
+      it('works with Vercel as the only trusted form (devnet beta)', async () => {
+        const h = harness({ siteHosts: { ...NO_TRUST, trustVercelApp: true } });
         h.store.addLaunchpad({ ...LIVE, siteHost: SITE_HOST });
         await h.service.issue('moonpad', signedRequest({ host: SITE_HOST }));
-        // Anything else is a mismatch, no longer "not configured".
+        // Anything else is a mismatch, not "not configured".
         const error = await issueError(
           h.service.issue('moonpad', signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` })),
         );
@@ -307,7 +421,7 @@ describe('issue a ticket', () => {
         h.store.addLaunchpad({ ...LIVE, siteHost: SITE_HOST });
         h.store.addLaunchpad({
           ...LIVE,
-          id: OTHER_ID,
+          id: RUGPAD_ID,
           slug: 'rugpad',
           siteHost: 'lp-rugpad.vercel.app',
         });
@@ -331,46 +445,38 @@ describe('issue a ticket', () => {
         expect([error.status, error.code]).toEqual([403, 'HOST_MISMATCH']);
         await h.service.issue('rugpad', signedRequest({ host: 'lp-rugpad.vercel.app' }));
       });
+    });
 
-      // Before: any well-formed recorded host was accepted as auth.host.
-      it('ignores a recorded host the launchpad cannot have, however well formed', async () => {
-        for (const siteHost of [
-          'evil.example',
-          `rugpad.${CLIENTS_DOMAIN}`,
-          'moonpad.evil.example',
-        ]) {
-          const h = harness();
-          h.store.addLaunchpad({ ...LIVE, siteHost });
-          const error = await issueError(
-            h.service.issue('moonpad', signedRequest({ host: siteHost })),
-          );
-          expect([error.status, error.code, siteHost]).toEqual([403, 'HOST_MISMATCH', siteHost]);
-          // The launchpad's own subdomain still works.
-          await h.service.issue('moonpad', signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` }));
-        }
-        // Without CLIENTS_DOMAIN such a host does not count as configured either.
-        const h = harness({ clientsDomain: null });
-        h.store.addLaunchpad({ ...LIVE, siteHost: 'evil.example' });
-        const error = await issueError(
-          h.service.issue('moonpad', signedRequest({ host: 'evil.example' })),
-        );
-        expect([error.status, error.code]).toEqual([503, 'NOT_CONFIGURED']);
-        // The own subdomain recorded as the host is accepted (it is the subdomain anyway).
-        const own = harness();
-        own.store.addLaunchpad({ ...LIVE, siteHost: `moonpad.${CLIENTS_DOMAIN}` });
-        await own.service.issue('moonpad', signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` }));
-      });
-
-      it('keeps the live rule: a sleeping or disabled launchpad gets no upload', async () => {
+    // Before: any well-formed recorded host was accepted as auth.host.
+    it('ignores a recorded host the launchpad cannot have, however well formed', async () => {
+      for (const siteHost of ['evil.example', `rugpad.${CLIENTS_DOMAIN}`, 'moonpad.evil.example']) {
         const h = harness();
-        for (const status of ['sleeping', 'disabled', 'draft']) {
-          h.store.addLaunchpad({ ...LIVE, status, siteHost: SITE_HOST });
-          const error = await issueError(
-            h.service.issue('moonpad', signedRequest({ host: SITE_HOST })),
-          );
-          expect([error.status, error.code]).toEqual([403, 'LAUNCHPAD_NOT_LIVE']);
+        h.store.addLaunchpad({ ...LIVE, siteHost });
+        for (const host of [siteHost, `moonpad.${CLIENTS_DOMAIN}`]) {
+          const error = await issueError(h.service.issue('moonpad', signedRequest({ host })));
+          expect([error.status, error.code, siteHost, host]).toEqual([
+            403,
+            'HOST_MISMATCH',
+            siteHost,
+            host,
+          ]);
         }
-      });
+      }
+      // The own custom domain recorded as the host is accepted.
+      const own = harness();
+      own.store.addLaunchpad({ ...LIVE, siteHost: `moonpad.${CLIENTS_DOMAIN}` });
+      await own.service.issue('moonpad', signedRequest({ host: `moonpad.${CLIENTS_DOMAIN}` }));
+    });
+
+    it('keeps the live rule: a sleeping, disabled or draft launchpad gets no upload', async () => {
+      const h = harness();
+      for (const status of ['sleeping', 'disabled', 'draft']) {
+        h.store.addLaunchpad({ ...LIVE, status, siteHost: WORKERS_SITE_HOST });
+        const error = await issueError(
+          h.service.issue('moonpad', signedRequest({ host: WORKERS_SITE_HOST })),
+        );
+        expect([error.status, error.code]).toEqual([403, 'LAUNCHPAD_NOT_LIVE']);
+      }
     });
 
     it('accepts local hosts only when allowed (development)', async () => {
@@ -379,10 +485,13 @@ describe('issue a ticket', () => {
       await h.service.issue('moonpad', signedRequest({ host: '127.0.0.1:3001' }));
     });
 
-    it('fails closed without CLIENTS_DOMAIN (503)', async () => {
-      const h = harness({ clientsDomain: null });
-      const error = await issueError(h.service.issue('moonpad', signedRequest()));
-      expect([error.status, error.code]).toEqual([503, 'NOT_CONFIGURED']);
+    it('fails closed when no client site host is trusted at all (503)', async () => {
+      const h = harness({ siteHosts: NO_TRUST });
+      for (const host of [`moonpad.${CLIENTS_DOMAIN}`, 'evil.example']) {
+        const error = await issueError(h.service.issue('moonpad', signedRequest({ host })));
+        expect([error.status, error.code]).toEqual([503, 'NOT_CONFIGURED']);
+      }
+      expect(h.logs.join(' ')).toContain('CF_WORKERS_SUBDOMAIN');
     });
 
     it('refuses unknown launchpads (404) and launchpads that are not live (403)', async () => {

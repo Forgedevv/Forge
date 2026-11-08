@@ -1,3 +1,4 @@
+import type { SiteHostTrust } from '@forge/shared';
 import type { CoinImageRehoster } from '../../coin-images';
 import { harness as jobsHarness } from '../../jobs/__tests__/fakes';
 import { createClaimsService } from '../claims';
@@ -15,8 +16,16 @@ const noImages = (): CoinImageRehoster => {
   throw new Error('unexpected coin image copy');
 };
 
+/** The workers.dev subdomain of the client sites in these tests (CF_WORKERS_SUBDOMAIN). */
+export const WORKERS_SUBDOMAIN = 'forgesites';
+
 export function launchpadsHarness(
-  opts: { clientsDomain?: string | null; images?: () => CoinImageRehoster } = {},
+  opts: {
+    clientsDomain?: string | null;
+    /** Overrides the trusted site hosts (default: CLIENTS_DOMAIN, the subdomain, Vercel). */
+    siteHosts?: Partial<SiteHostTrust>;
+    images?: () => CoinImageRehoster;
+  } = {},
 ) {
   const base = jobsHarness();
   const chain = new FakeClaimsChain();
@@ -30,7 +39,12 @@ export function launchpadsHarness(
       store: base.store,
       chain,
       logger: base.logger,
-      clientsDomain: opts.clientsDomain === undefined ? 'sites.example.com' : opts.clientsDomain,
+      siteHosts: {
+        clientsDomain: opts.clientsDomain === undefined ? 'sites.example.com' : opts.clientsDomain,
+        workersSubdomain: WORKERS_SUBDOMAIN,
+        trustVercelApp: true,
+        ...opts.siteHosts,
+      },
       now: () => NOW,
     }),
     claims: createClaimsService({ store: base.store, chain, logger: base.logger }),

@@ -1,3 +1,5 @@
+import type { SiteHostTrust } from '@forge/shared';
+import { readSiteHostTrust, SiteHostConfigError } from '../site-hosts';
 import {
   CALLER_CLASSES,
   classCeilingRule,
@@ -31,11 +33,15 @@ import { MIN_SERVER_TOKEN_SECRET_BYTES, readServerTokenSecret } from './server-t
  *                             set (local development and tests). Its host must match the
  *                             cluster; the genesis hash is also checked at runtime.
  * - NEXT_PUBLIC_APP_URL       the FORGE site; its origin is always allowed.
- * - CLIENTS_DOMAIN            client sites live at https://<slug>.<CLIENTS_DOMAIN>. Optional: when
- *                             absent, a client site's browser origin is only accepted at the exact
- *                             host recorded for it (`launchpads.site_host`, origins.ts), next to
- *                             the FORGE site, previews awaiting approval and localhost outside
- *                             production.
+ * - CLIENTS_DOMAIN, CF_WORKERS_SUBDOMAIN, FORGE_TRUST_VERCEL_HOSTS
+ *                             which client-site hosts are trusted (site-hosts.ts): the origin
+ *                             https://<slug>.<CLIENTS_DOMAIN>, the exact host recorded for a
+ *                             launchpad (`launchpads.site_host`: `<slug>.<CLIENTS_DOMAIN>`,
+ *                             `lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev`, or `<one label>.vercel.app`
+ *                             while FORGE_TRUST_VERCEL_HOSTS is on) and the shape of preview origins
+ *                             (origins.ts, supabase-directory.ts). Each optional; an invalid
+ *                             value, FORGE_TRUST_VERCEL_HOSTS=on on mainnet-beta, or no form
+ *                             trusted at all when strict, is a configuration error.
  * - SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
  *                             launchpad slug and preview lookups (cached snapshot). Optional: when
  *                             absent, client-site origins and server tokens are refused.
@@ -87,8 +93,10 @@ export interface RelayConfig {
   upstreamSharesRpcUrl: boolean;
   /** Origin of the FORGE site (NEXT_PUBLIC_APP_URL), e.g. `https://forge.example`. */
   appOrigin: string | null;
-  /** Lower-case domain of the client sites, e.g. `forge-sites.app`, or null. */
+  /** Lower-case domain of the client sites, e.g. `forge-sites.app`, or null (= siteHosts). */
   clientsDomain: string | null;
+  /** Which recorded client-site hosts and preview origins are trusted (site-hosts.ts). */
+  siteHosts: SiteHostTrust;
   /** Outside production, `http://localhost:*` and `http://127.0.0.1:*` are allowed origins. */
   allowLocalhost: boolean;
   /** Secret of the server-to-server tokens, or null when the tier is disabled. */
@@ -223,16 +231,14 @@ function readAppOrigin(env: Env): string | null {
   return url.origin;
 }
 
-const DOMAIN_RE = /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-
-function readClientsDomain(env: Env): string | null {
-  const raw = trimmed(env, 'CLIENTS_DOMAIN');
-  if (!raw) return null;
-  const domain = raw.toLowerCase();
-  if (!DOMAIN_RE.test(domain)) {
-    throw new RelayConfigError('CLIENTS_DOMAIN must be a bare domain such as forge-sites.app');
+/** CLIENTS_DOMAIN, CF_WORKERS_SUBDOMAIN and FORGE_TRUST_VERCEL_HOSTS (site-hosts.ts). */
+function readSiteHosts(env: Env): SiteHostTrust {
+  try {
+    return readSiteHostTrust(env);
+  } catch (error) {
+    if (error instanceof SiteHostConfigError) throw new RelayConfigError(error.message);
+    throw error;
   }
-  return domain;
 }
 
 function readTokenSecret(env: Env): Buffer | null {
@@ -313,13 +319,15 @@ export function readLimits(env: Env): RelayLimits {
 export function readRelayConfig(env: Env = process.env): RelayConfig {
   const cluster = readCluster(env);
   const upstream = readUpstream(env, cluster);
+  const siteHosts = readSiteHosts(env);
   return {
     cluster,
     upstreamUrl: upstream.url,
     upstreamSource: upstream.source,
     upstreamSharesRpcUrl: upstream.source === 'RPC_URL' || trimmed(env, 'RPC_URL') === upstream.url,
     appOrigin: readAppOrigin(env),
-    clientsDomain: readClientsDomain(env),
+    clientsDomain: siteHosts.clientsDomain,
+    siteHosts,
     allowLocalhost: env.NODE_ENV !== 'production',
     tokenSecret: readTokenSecret(env),
     allowAnonymous: readAnonymous(env, cluster),

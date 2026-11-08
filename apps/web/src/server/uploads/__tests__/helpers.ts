@@ -1,4 +1,5 @@
 import { createHash, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
+import type { SiteHostTrust } from '@forge/shared';
 import { base58Encode } from '../../auth/base58';
 import type { MintChecker } from '../chain';
 import type { UploadRequest } from '../contract';
@@ -16,6 +17,16 @@ import { createFakeR2 } from './fake-r2';
 
 export const T0 = Date.parse('2026-10-11T12:00:00.000Z');
 export const CLIENTS_DOMAIN = 'forge-sites.app';
+/** The workers.dev subdomain of the client sites' Cloudflare account (CF_WORKERS_SUBDOMAIN). */
+export const WORKERS_SUBDOMAIN = 'forgesites';
+/** moonpad's production Worker host on workers.dev. */
+export const WORKERS_SITE_HOST = `lp-moonpad.${WORKERS_SUBDOMAIN}.workers.dev`;
+/** What the tests trust by default: both Cloudflare forms, and Vercel (devnet transition). */
+export const SITE_HOSTS: SiteHostTrust = {
+  clientsDomain: CLIENTS_DOMAIN,
+  workersSubdomain: WORKERS_SUBDOMAIN,
+  trustVercelApp: true,
+};
 export const ENDPOINT = 'https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com';
 export const BUCKET = 'forge-dev';
 export const PUBLIC_BASE = 'https://pub-0123456789abcdef0123456789abcdef.r2.dev';
@@ -46,12 +57,13 @@ export function pngBytes(size = 1024, fill = 7): Uint8Array {
   return bytes;
 }
 
+/** moonpad, live on its custom domain `moonpad.<CLIENTS_DOMAIN>` (its recorded `site_host`). */
 export const LIVE: LaunchpadRef = {
   id: '6f1c2b8e-4d4a-4c7e-9a43-0c2b5d1e7f10',
   slug: 'moonpad',
   status: 'live',
   coinMint: null,
-  siteHost: null,
+  siteHost: `moonpad.${CLIENTS_DOMAIN}`,
 };
 
 export interface RequestOptions {
@@ -182,7 +194,7 @@ export function harness(
   const raw = createUploadService({
     store,
     storage,
-    clientsDomain: CLIENTS_DOMAIN,
+    siteHosts: SITE_HOSTS,
     mintChecker,
     now: () => clock.now,
     limiter: new SlidingWindowLimiter(() => clock.now),

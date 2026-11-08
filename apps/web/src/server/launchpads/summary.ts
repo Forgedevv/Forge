@@ -3,6 +3,7 @@ import {
   type LaunchpadDetail,
   type LaunchpadSpecDraft,
   type LaunchpadSummary,
+  type SiteHostTrust,
 } from '@forge/shared';
 import { PublicKey } from '@solana/web3.js';
 import { RouteError, NOT_FOUND_MESSAGES } from '../jobs/http';
@@ -48,10 +49,11 @@ export interface LaunchpadReadsDeps {
   chain: ClaimsChain;
   logger: RoutesLogger;
   /**
-   * CLIENTS_DOMAIN: client sites are served at https://<slug>.<domain>, unless the builder recorded
-   * the exact host of the site (`launchpads.site_host`), which wins.
+   * Which recorded site hosts are trusted (site-hosts.ts). The link is the exact host the builder
+   * recorded for the site (`launchpads.site_host`) when trusted, else https://<slug>.<CLIENTS_DOMAIN>
+   * when CLIENTS_DOMAIN is set.
    */
-  clientsDomain: string | null;
+  siteHosts: SiteHostTrust;
   /** Clock of the "start again" payment checks, in ms. */
   now?: () => number;
 }
@@ -93,7 +95,7 @@ function parseKey(value: string | null): PublicKey | null {
 }
 
 export function createLaunchpadReads(deps: LaunchpadReadsDeps): LaunchpadReads {
-  const { store, chain, logger, clientsDomain } = deps;
+  const { store, chain, logger, siteHosts } = deps;
   const now = deps.now ?? Date.now;
 
   /**
@@ -102,10 +104,10 @@ export function createLaunchpadReads(deps: LaunchpadReadsDeps): LaunchpadReads {
    */
   function siteUrl(launchpad: LaunchpadRecord): string | null {
     if (launchpad.status !== 'live' && launchpad.status !== 'sleeping') return null;
-    const recorded = trustedSiteHost(launchpad.siteHost, launchpad.slug, clientsDomain);
+    const recorded = trustedSiteHost(launchpad.siteHost, launchpad.slug, siteHosts);
     if (recorded !== null) return `https://${recorded}`;
-    if (!clientsDomain) return null;
-    return `https://${launchpad.slug}.${clientsDomain}`;
+    if (!siteHosts.clientsDomain) return null;
+    return `https://${launchpad.slug}.${siteHosts.clientsDomain}`;
   }
 
   async function onchain(launchpad: LaunchpadRecord): Promise<OnchainFigures> {

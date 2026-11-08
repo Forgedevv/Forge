@@ -1,3 +1,6 @@
+import type { SiteHostTrust } from '@forge/shared';
+import { readSiteHostTrust, SiteHostConfigError } from '../site-hosts';
+
 /*
  * Environment of the job and launchpad routes (docs/INTERFACES.md §8). Read lazily, at the first
  * request, so that a build without secrets still succeeds. Error messages name variables, never
@@ -19,8 +22,13 @@ export interface RoutesConfig {
   rpcUrl: string;
   supabaseUrl: string;
   supabaseServiceRoleKey: string;
-  /** Domain of the client sites (`<slug>.<domain>`), when configured. */
+  /** Domain of the client sites (`<slug>.<domain>`), when configured (= siteHosts). */
   clientsDomain: string | null;
+  /**
+   * Which recorded site hosts the dashboard links to (site-hosts.ts: CLIENTS_DOMAIN,
+   * CF_WORKERS_SUBDOMAIN, FORGE_TRUST_VERCEL_HOSTS).
+   */
+  siteHosts: SiteHostTrust;
 }
 
 function required(env: Env, name: string): string {
@@ -65,23 +73,31 @@ export function readRpcUrl(env: Env, cluster: Cluster): string {
   return url;
 }
 
-const HOST_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-
-/** Optional CLIENTS_DOMAIN (same variable as the builder): a lowercase host name. */
-export function readClientsDomain(env: Env): string | null {
-  const value = env.CLIENTS_DOMAIN?.trim().toLowerCase();
-  if (value === undefined || value === '') return null;
-  if (!HOST_RE.test(value)) throw new RoutesConfigError('CLIENTS_DOMAIN is not a valid host name');
-  return value;
+/**
+ * CLIENTS_DOMAIN (same variable as the builder), CF_WORKERS_SUBDOMAIN and FORGE_TRUST_VERCEL_HOSTS
+ * (site-hosts.ts). An invalid value, or Vercel trusted on mainnet-beta, is a configuration error.
+ */
+export function readSiteHosts(env: Env): SiteHostTrust {
+  try {
+    return readSiteHostTrust(env);
+  } catch (error) {
+    if (error instanceof SiteHostConfigError) throw new RoutesConfigError(error.message);
+    throw error;
+  }
 }
 
 export function readRoutesConfig(env: Env = process.env): RoutesConfig {
   const cluster = readCluster(env);
+  const rpcUrl = readRpcUrl(env, cluster);
+  const supabaseUrl = required(env, 'SUPABASE_URL');
+  const supabaseServiceRoleKey = required(env, 'SUPABASE_SERVICE_ROLE_KEY');
+  const siteHosts = readSiteHosts(env);
   return {
     cluster,
-    rpcUrl: readRpcUrl(env, cluster),
-    supabaseUrl: required(env, 'SUPABASE_URL'),
-    supabaseServiceRoleKey: required(env, 'SUPABASE_SERVICE_ROLE_KEY'),
-    clientsDomain: readClientsDomain(env),
+    rpcUrl,
+    supabaseUrl,
+    supabaseServiceRoleKey,
+    clientsDomain: siteHosts.clientsDomain,
+    siteHosts,
   };
 }
