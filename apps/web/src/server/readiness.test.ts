@@ -153,6 +153,11 @@ describe('checkServerReadiness', () => {
     });
     stubAll({ ...MAINNET, FORGE_TRUST_VERCEL_HOSTS: 'off' });
     expect(checkServerReadiness()).toEqual({ ok: true, cluster: 'mainnet-beta' });
+    // Devnet on Cloudflare: Vercel off by default, an explicit on still allowed (transition).
+    stubAll({ ...READY, CF_WORKERS_SUBDOMAIN: 'forgesites' });
+    expect(checkServerReadiness()).toMatchObject({ ok: true });
+    stubAll({ ...READY, CF_WORKERS_SUBDOMAIN: 'forgesites', FORGE_TRUST_VERCEL_HOSTS: 'on' });
+    expect(checkServerReadiness()).toMatchObject({ ok: true });
     // Production that trusts no client-site host at all (no workers.dev subdomain, no clients
     // domain, and Vercel never on mainnet).
     stubAll({ ...MAINNET, CF_WORKERS_SUBDOMAIN: '' });

@@ -47,6 +47,40 @@ describe('readSiteHostTrust', () => {
     expect(refused.message).toContain('refused on mainnet-beta');
   });
 
+  it('defaults to Vercel off once the client sites are on Cloudflare (CF_WORKERS_SUBDOMAIN)', () => {
+    expect(readSiteHostTrust({ CF_WORKERS_SUBDOMAIN: 'forgesites' })).toEqual({
+      clientsDomain: null,
+      workersSubdomain: 'forgesites',
+      trustVercelApp: false,
+    });
+    expect(
+      readSiteHostTrust({
+        SOLANA_CLUSTER: 'devnet',
+        NODE_ENV: 'production',
+        CLIENTS_DOMAIN: 'forge-sites.app',
+        CF_WORKERS_SUBDOMAIN: 'forgesites',
+        FORGE_TRUST_VERCEL_HOSTS: '',
+      }).trustVercelApp,
+    ).toBe(false);
+    // The devnet transition window: an explicit on still trusts both.
+    expect(
+      readSiteHostTrust({ CF_WORKERS_SUBDOMAIN: 'forgesites', FORGE_TRUST_VERCEL_HOSTS: 'on' })
+        .trustVercelApp,
+    ).toBe(true);
+    // CLIENTS_DOMAIN alone is not Cloudflare (Vercel attached it too): Vercel mode on devnet.
+    expect(readSiteHostTrust({ CLIENTS_DOMAIN: 'forge-sites.app' }).trustVercelApp).toBe(true);
+    // An invalid subdomain still means Cloudflare hosting: Vercel stays off (fail closed).
+    expect(readSiteHostTrustLenient({ CF_WORKERS_SUBDOMAIN: 'a.b' }).trustVercelApp).toBe(false);
+    // Mainnet: refused whatever the hosting.
+    expect(
+      errorOf({
+        SOLANA_CLUSTER: 'mainnet-beta',
+        CF_WORKERS_SUBDOMAIN: 'forgesites',
+        FORGE_TRUST_VERCEL_HOSTS: 'on',
+      }).variables,
+    ).toEqual(['FORGE_TRUST_VERCEL_HOSTS']);
+  });
+
   it('reads both Cloudflare forms, trimmed and lowercased', () => {
     expect(
       readSiteHostTrust({

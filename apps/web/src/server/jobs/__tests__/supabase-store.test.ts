@@ -423,8 +423,15 @@ describe('readRoutesConfig', () => {
     expect(readRoutesConfig({ ...base, CF_WORKERS_SUBDOMAIN: 'forgesites' }).siteHosts).toEqual({
       clientsDomain: null,
       workersSubdomain: 'forgesites',
-      trustVercelApp: true,
+      trustVercelApp: false,
     });
+    expect(
+      readRoutesConfig({
+        ...base,
+        CF_WORKERS_SUBDOMAIN: 'forgesites',
+        FORGE_TRUST_VERCEL_HOSTS: 'on',
+      }).siteHosts.trustVercelApp,
+    ).toBe(true);
     expect(() => readRoutesConfig({ ...base, CF_WORKERS_SUBDOMAIN: 'a.b' })).toThrow(
       /CF_WORKERS_SUBDOMAIN/,
     );

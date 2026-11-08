@@ -18,9 +18,13 @@ import { isClientsDomain, isWorkersSubdomain, type SiteHostTrust } from '@forge/
  *                             as the shape of its previews. Unset: no workers.dev host is trusted.
  *   FORGE_TRUST_VERCEL_HOSTS  `on` or `off`. Also trust the `<one label>.vercel.app` hosts recorded
  *                             before the move to Cloudflare, and Vercel previews (devnet transition,
- *                             removed with migration 0019). Default: `on` on devnet, `off` on
- *                             mainnet-beta. `on` with SOLANA_CLUSTER=mainnet-beta is a
- *                             configuration error: Vercel is never trusted on mainnet.
+ *                             removed with migration 0019). Default: `off` as soon as
+ *                             CF_WORKERS_SUBDOMAIN is set (the client sites are on Cloudflare: a
+ *                             `*.vercel.app` name is then nobody FORGE knows), `on` on devnet
+ *                             without it (Vercel hosting), `off` on mainnet-beta. An explicit `on`
+ *                             is still allowed on devnet (the transition window, both forms
+ *                             trusted); with SOLANA_CLUSTER=mainnet-beta it is a configuration
+ *                             error: Vercel is never trusted on mainnet.
  *
  * Strict mode (NODE_ENV=production or SOLANA_CLUSTER=mainnet-beta): a configuration that trusts no
  * client-site host at all (none of the three) is a configuration error too, since no client site
@@ -92,11 +96,16 @@ function readWorkersSubdomain(env: Env): string | null | Problem {
   };
 }
 
-function readTrustVercel(env: Env, cluster: Cluster | null): boolean | Problem {
+function readTrustVercel(
+  env: Env,
+  cluster: Cluster | null,
+  cloudflare: boolean,
+): boolean | Problem {
   const raw = trimmed(env, 'FORGE_TRUST_VERCEL_HOSTS')?.toLowerCase();
   // An unknown cluster counts as mainnet: Vercel stays untrusted (fail closed).
   const mainnet = cluster !== 'devnet';
-  if (raw === undefined) return !mainnet;
+  // Unset: trusted only in Vercel mode (devnet, client sites not on Cloudflare).
+  if (raw === undefined) return !mainnet && !cloudflare;
   if (raw === 'off') return false;
   if (raw !== 'on') {
     return {
@@ -135,7 +144,9 @@ function read(env: Env): { trust: SiteHostTrust; problems: Problem[] } {
   if (isProblem(clientsDomain)) problems.push(clientsDomain);
   const workersSubdomain = readWorkersSubdomain(env);
   if (isProblem(workersSubdomain)) problems.push(workersSubdomain);
-  const trustVercelApp = readTrustVercel(env, isProblem(cluster) ? null : cluster);
+  // Any CF_WORKERS_SUBDOMAIN value, even an invalid one, means Cloudflare hosting (fail closed).
+  const cloudflare = trimmed(env, 'CF_WORKERS_SUBDOMAIN') !== undefined;
+  const trustVercelApp = readTrustVercel(env, isProblem(cluster) ? null : cluster, cloudflare);
   if (isProblem(trustVercelApp)) problems.push(trustVercelApp);
   const trust: SiteHostTrust = {
     clientsDomain: isProblem(clientsDomain) ? null : clientsDomain,

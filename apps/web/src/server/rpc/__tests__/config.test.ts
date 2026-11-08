@@ -82,12 +82,21 @@ describe('readRelayConfig', () => {
   });
 
   it('reads which client-site hosts it trusts (CF-03)', () => {
-    // Devnet: Vercel stays trusted by default during the transition.
+    // Devnet with the client sites on Cloudflare: Vercel is not trusted unless asked for.
     expect(readRelayConfig({ ...BASE, CF_WORKERS_SUBDOMAIN: ' ForgeSites ' }).siteHosts).toEqual({
       clientsDomain: 'forge-sites.app',
       workersSubdomain: 'forgesites',
-      trustVercelApp: true,
+      trustVercelApp: false,
     });
+    expect(
+      readRelayConfig({
+        ...BASE,
+        CF_WORKERS_SUBDOMAIN: 'forgesites',
+        FORGE_TRUST_VERCEL_HOSTS: 'on',
+      }).siteHosts.trustVercelApp,
+    ).toBe(true);
+    // Devnet on Vercel (no CF_WORKERS_SUBDOMAIN): Vercel stays trusted by default.
+    expect(readRelayConfig(BASE).siteHosts.trustVercelApp).toBe(true);
     expect(readRelayConfig({ ...BASE, FORGE_TRUST_VERCEL_HOSTS: 'off' }).siteHosts).toMatchObject({
       workersSubdomain: null,
       trustVercelApp: false,

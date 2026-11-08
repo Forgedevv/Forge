@@ -246,10 +246,11 @@ describe('GET /api/coin-meta/:slug', () => {
   });
 
   it('reads the trusted hosts from the environment without ever failing on them', () => {
+    // Client sites on Cloudflare: Vercel is not trusted unless asked for.
     expect(readSiteHostTrustLenient({ CF_WORKERS_SUBDOMAIN: 'ForgeSites' })).toEqual({
       clientsDomain: null,
       workersSubdomain: 'forgesites',
-      trustVercelApp: true,
+      trustVercelApp: false,
     });
     // Invalid or refused values are dropped (fail closed), never thrown.
     expect(
