@@ -103,6 +103,14 @@ export interface SleepDeps {
   slotYieldMs?: number;
 }
 
+export interface ModeChangeOptions {
+  /**
+   * The team's re-enable of a site cut by FORGE (disable.ts `reenableLaunchpad`, Cloudflare only):
+   * a default branch in `mode: disabled` is brought back to `live`.
+   */
+  reenable?: boolean;
+}
+
 export interface ModeChange {
   launchpadId: string;
   slug: string;
@@ -154,9 +162,14 @@ export async function setLaunchpadMode(
   launchpadId: string,
   target: SleepTarget,
   signal: AbortSignal = new AbortController().signal,
+  opts: ModeChangeOptions = {},
 ): Promise<ModeChange> {
   if (deps.vercel === undefined && deps.cloudflare === undefined) {
     throw new PipelineError('no site hosting is configured');
+  }
+  const reenable = opts.reenable === true && target === 'live';
+  if (opts.reenable === true && (!reenable || deps.cloudflare === undefined)) {
+    throw new PipelineError('a re-enable brings a site back to live on Cloudflare only');
   }
   const lp = await deps.store.getLaunchpad(launchpadId);
   if (!lp) throw new PipelineError('launchpad not found');
@@ -175,7 +188,10 @@ export async function setLaunchpadMode(
     throw new PipelineError('forge.config.json is missing from the default branch');
   const raw = parseSiteConfig(text);
   const config = typedSiteConfig(raw);
-  if (config.mode === 'disabled') throw new PipelineError('the site is disabled by FORGE');
+  // Only the team's re-enable brings back a site cut by FORGE.
+  if (config.mode === 'disabled' && !reenable) {
+    throw new PipelineError('the site is disabled by FORGE');
+  }
   if (config.slug !== lp.slug) throw new PipelineError('forge.config.json slug does not match');
   // Cloudflare: refused before any commit when the site was never released there.
   if (deps.cloudflare !== undefined) await productionVersionOf(deps.cloudflare.client, lp.slug);
@@ -187,7 +203,11 @@ export async function setLaunchpadMode(
     const commit = await deps.github.commitFiles({
       repo: repo.name,
       branch: repo.defaultBranch,
-      message: target === 'sleeping' ? 'Put the site to sleep' : 'Wake the site up',
+      message: reenable
+        ? 'Re-enable the site (FORGE team)'
+        : target === 'sleeping'
+          ? 'Put the site to sleep'
+          : 'Wake the site up',
       files: [{ path: SITE_CONFIG_PATH, content: serializeSiteConfig(withMode(raw, target)) }],
       expectedHeadSha: sha,
     });
@@ -248,7 +268,11 @@ export async function setLaunchpadMode(
   }
   deps.logger.info(
     { launchpadId: lp.id, slug: lp.slug, mode: target, deployment: deploymentId, sha },
-    target === 'sleeping' ? 'launchpad put to sleep' : 'launchpad woken up',
+    reenable
+      ? 'launchpad re-enabled'
+      : target === 'sleeping'
+        ? 'launchpad put to sleep'
+        : 'launchpad woken up',
   );
   return { launchpadId: lp.id, slug: lp.slug, mode: target, committed, deploymentId };
 }

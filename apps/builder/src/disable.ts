@@ -1,6 +1,14 @@
 /// <reference types="node" />
 import type { Alerter } from './alerts.js';
+import {
+  CF_SCRIPT_NOT_FOUND,
+  isCloudflareError,
+  type CloudflareClient,
+} from './cloudflare/client.js';
+import { CUT_TAG, cutAnnotations, parseVersionMessage, siteScript } from './cloudflare/names.js';
 import { repoNameForSlug, type GithubClient } from './github.js';
+import type { SiteCloudflare } from './pipeline/cloudflare-mode.js';
+import { deployVersionOnce } from './pipeline/cloudflare-site.js';
 import { guard, poolConfigKeys, StepAbortedError } from './pipeline/context.js';
 import { PipelineError } from './pipeline/errors.js';
 import {
@@ -10,8 +18,14 @@ import {
   typedSiteConfig,
   withMode,
 } from './pipeline/site-config.js';
-import type { LaunchpadRecord, SleepStore } from './pipeline/store.js';
-import { assertNotPaused } from './sleep.js';
+import type { LaunchpadRecord, SiteUpkeepStore, SleepStore } from './pipeline/store.js';
+import {
+  assertNotPaused,
+  DeploysPausedError,
+  setLaunchpadMode,
+  type ModeChange,
+  type SleepDeps,
+} from './sleep.js';
 import {
   clientProjectVars,
   projectNameForSlug,
@@ -38,12 +52,48 @@ import { sanitizeError } from './worker/messages.js';
  * enough, since the mode is enforced by the site's own code. Idempotent: a paused project is left
  * alone (no commit, no deployment, no alert). The builder never re-enables a site: the team does it
  * by hand (mode back to live on the default branch, a release, and an unpause).
+ *
+ * Cloudflare hosting (`DisableDeps.cloudflare`, SPEC-CLOUDFLARE section 3.2, decision D24).
+ * Workers have no pause: the cut is a version written by FORGE, so it needs no build and works
+ * even when the site's build is broken. Allowed while `deploys_paused` is set (it replaces the
+ * Vercel pause, which was too):
+ *
+ *   1. `lp-<slug>`: the FORGE maintenance version (cloudflare/maintenance.ts: static 503 page, no
+ *      client code, no binding so no relay token, no asset), annotated `forge-cut` /
+ *      `forge1:cut:<launchpadId>`, uploaded, then deployed at 100 % once the launchpad is read
+ *      again (still disabled), and read back. Skipped when lp-<slug> already serves it.
+ *   2. Native preview URLs off (`previews_enabled: false`); `workers.dev` left as it was. A custom
+ *      domain stays in place: it serves the maintenance page.
+ *   3. Every preview Worker `pv-<slug>-*` of the launchpad deleted.
+ *   4. `mode: disabled` committed on the default branch when `deploys_paused` is not set (deploy.ts
+ *      never releases such a site). Best effort, after the site is down: a GitHub failure never
+ *      stops the cut; a launchpad already cut gets it at the first sweep of each process.
+ *
+ * "Already cut" (nothing to do, no alert) needs all of: lp-<slug> serves exactly one version at
+ * 100 %, that version carries `forge-cut` and `forge1:cut:<this launchpad's id>` (only the builder's
+ * token writes annotations), native preview URLs are off, no `pv-<slug>-*` is left. A launchpad
+ * with no production Worker and no preview has nothing deployed. The team re-enables a site with
+ * `--reenable <slug>` (`reenableLaunchpad`, after setting the status back to `live`).
  */
+
+/** Cloudflare calls of the cut. */
+export type CutCloudflareClient = Pick<
+  CloudflareClient,
+  | 'getActiveDeployment'
+  | 'getVersion'
+  | 'uploadMaintenanceVersion'
+  | 'deployVersion'
+  | 'getSubdomain'
+  | 'setSubdomain'
+  | 'listPreviewScripts'
+  | 'deleteScript'
+>;
 
 export interface DisableDeps {
   store: Pick<SleepStore, 'getLaunchpad' | 'listDisabled'>;
   github: Pick<GithubClient, 'getRepo' | 'getBranchHead' | 'readFile' | 'commitFiles'>;
-  vercel: Pick<
+  /** Vercel hosting (the default until CF-15). */
+  vercel?: Pick<
     VercelClient,
     | 'getProject'
     | 'getDeployment'
@@ -54,6 +104,8 @@ export interface DisableDeps {
     | 'promoteToProduction'
     | 'pauseProject'
   >;
+  /** Cloudflare hosting: the cut is the FORGE maintenance version (used instead of `vercel`). */
+  cloudflare?: { client: CutCloudflareClient };
   /** Public variables of client projects (as for the pipeline). */
   projectEnv: Readonly<Record<string, string>>;
   /** Signs the per-launchpad relay token of each project (relay-token.ts). */
@@ -72,13 +124,22 @@ export interface DisableDeps {
    * skips the verification reads and only pauses.
    */
   verified?: Map<string, string>;
+  /**
+   * Cloudflare: launchpads whose default branch this process found (or made) `mode: disabled`. A
+   * launchpad already cut is checked once per process.
+   */
+  modeChecked?: Set<string>;
 }
 
+/** The deps of the Vercel cut (the Vercel client is there). */
+type VercelDisableDeps = DisableDeps & { vercel: NonNullable<DisableDeps['vercel']> };
+
 /**
- * `maintenance`: the maintenance page serves production and the project is paused. `paused`: the
- * project is paused; the maintenance page could not be deployed (or nothing went to production).
+ * `maintenance`: the maintenance page serves production (Vercel: and the project is paused).
+ * `paused` (Vercel): the project is paused; the maintenance page could not be deployed (or nothing
+ * went to production). `previews` (Cloudflare): no production Worker, only previews to delete.
  */
-export type CutHow = 'maintenance' | 'paused';
+export type CutHow = 'maintenance' | 'paused' | 'previews';
 
 export type CutOutcome =
   /** The launchpad is not (or no longer) disabled: nothing to cut. */
@@ -99,12 +160,24 @@ export interface DisableSweepResult {
 /** Pages read per sweep at most (a guard against a runaway listing). */
 const MAX_PAGES = 1_000;
 
+/** Alert text of each kind of cut. */
+const VERCEL_CUT_MESSAGES: Readonly<Record<CutHow, string>> = {
+  maintenance: 'Disabled launchpad: maintenance page deployed and Vercel project paused',
+  paused: 'Disabled launchpad: Vercel project paused (the maintenance page could not be deployed)',
+  previews: 'Disabled launchpad: previews cut',
+};
+const CLOUDFLARE_CUT_MESSAGES: Readonly<Record<CutHow, string>> = {
+  maintenance: 'Disabled launchpad: FORGE maintenance version deployed, preview Workers deleted',
+  paused: 'Disabled launchpad: site cut',
+  previews: 'Disabled launchpad: preview Workers deleted (no production Worker)',
+};
+
 const stateKey = (project: VercelProject): string =>
   `${project.id}|${project.productionDeploymentId ?? ''}|${project.paused}`;
 
 /** True when the production deployment serves a `mode: disabled` build of the repo. */
 async function productionServesDisabled(
-  deps: DisableDeps,
+  deps: VercelDisableDeps,
   lp: LaunchpadRecord,
   deploymentId: string,
 ): Promise<boolean> {
@@ -125,7 +198,7 @@ async function productionServesDisabled(
 
 /** Commits `mode: disabled` (when needed), deploys it to production and promotes it. */
 async function deployMaintenance(
-  deps: DisableDeps,
+  deps: VercelDisableDeps,
   lp: LaunchpadRecord,
   project: VercelProject,
   signal: AbortSignal,
@@ -196,6 +269,19 @@ export async function cutDisabledLaunchpad(
 ): Promise<CutOutcome> {
   const lp = await deps.store.getLaunchpad(launchpadId);
   if (!lp || lp.status !== 'disabled') return { state: 'not-disabled' };
+  if (deps.cloudflare !== undefined)
+    return cutOnCloudflare(deps, deps.cloudflare.client, lp, signal);
+  const vercel = deps.vercel;
+  if (vercel === undefined) throw new PipelineError('no site hosting is configured');
+  return cutOnVercel({ ...deps, vercel }, lp, signal);
+}
+
+/** Vercel: the maintenance page when possible, the pause always. */
+async function cutOnVercel(
+  deps: VercelDisableDeps,
+  lp: LaunchpadRecord,
+  signal: AbortSignal,
+): Promise<CutOutcome> {
   const project = await deps.vercel.getProject(lp.vercel_project_id ?? projectNameForSlug(lp.slug));
   if (!project) return { state: 'nothing-deployed' };
   // Only the pause cuts the site whatever its code does: nothing else counts as cut.
@@ -232,6 +318,228 @@ export async function cutDisabledLaunchpad(
     return pause('paused', sanitizeError(err));
   }
   return pause('maintenance');
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cloudflare
+// ---------------------------------------------------------------------------------------------
+
+/** What `lp-<slug>` serves: this launchpad's cut, something else, or no Worker at all. */
+type ProductionState = 'cut' | 'other' | 'absent';
+
+async function productionState(
+  client: CutCloudflareClient,
+  lp: Pick<LaunchpadRecord, 'id' | 'slug'>,
+): Promise<ProductionState> {
+  const script = siteScript(lp.slug);
+  let deployment;
+  try {
+    deployment = await client.getActiveDeployment(script);
+  } catch (err) {
+    if (isCloudflareError(err, CF_SCRIPT_NOT_FOUND)) return 'absent';
+    throw err;
+  }
+  const only = deployment?.versions.length === 1 ? deployment.versions[0] : undefined;
+  if (only === undefined || only.percentage !== 100) return 'other';
+  const version = await client.getVersion(script, only.versionId);
+  const parsed = parseVersionMessage(version.annotations.message);
+  return version.annotations.tag === CUT_TAG &&
+    parsed?.kind === 'cut' &&
+    parsed.launchpadId === lp.id
+    ? 'cut'
+    : 'other';
+}
+
+export interface CloudflareCutState {
+  production: ProductionState;
+  /** Native preview URLs of lp-<slug> (false when it does not exist). */
+  previewsEnabled: boolean;
+  /** Preview Workers of the launchpad still there. */
+  previews: string[];
+}
+
+/** Reads what a cut needs to know about one launchpad on Cloudflare. */
+export async function readCloudflareCutState(
+  client: CutCloudflareClient,
+  lp: Pick<LaunchpadRecord, 'id' | 'slug'>,
+): Promise<CloudflareCutState> {
+  const production = await productionState(client, lp);
+  let previewsEnabled = false;
+  if (production !== 'absent') {
+    try {
+      previewsEnabled = (await client.getSubdomain(siteScript(lp.slug))).previewsEnabled;
+    } catch (err) {
+      // Deleted between the two reads: nothing to turn off.
+      if (!isCloudflareError(err, CF_SCRIPT_NOT_FOUND)) throw err;
+    }
+  }
+  const previews = (await client.listPreviewScripts(lp.slug)).map((s) => s.name);
+  return { production, previewsEnabled, previews };
+}
+
+/** True when the state is a complete cut (see the module comment). */
+export function isCloudflareCut(state: CloudflareCutState): boolean {
+  return state.production === 'cut' && !state.previewsEnabled && state.previews.length === 0;
+}
+
+/**
+ * `mode: disabled` on the default branch, when `deploys_paused` is not set (the cut itself never
+ * waits for it). Best effort: returns why it was not made, never throws but on an abort.
+ */
+async function ensureDisabledMode(
+  deps: DisableDeps,
+  lp: LaunchpadRecord,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  if (deps.modeChecked?.has(lp.id)) return undefined;
+  try {
+    await assertNotPaused(deps);
+  } catch (err) {
+    if (err instanceof DeploysPausedError) {
+      return err.unreadable
+        ? 'mode commit skipped: deploys_paused could not be read'
+        : 'mode commit skipped: deploys_paused is set';
+    }
+    throw err;
+  }
+  try {
+    const repo = await deps.github.getRepo(repoNameForSlug(lp.slug));
+    if (!repo) return 'mode commit skipped: the launchpad repository does not exist';
+    const head = await deps.github.getBranchHead(repo.name, repo.defaultBranch);
+    if (head === null) return 'mode commit skipped: the default branch does not exist';
+    const text = await deps.github.readFile(repo.name, SITE_CONFIG_PATH, head);
+    if (text === null) return 'mode commit skipped: forge.config.json is missing';
+    const raw = parseSiteConfig(text);
+    const config = typedSiteConfig(raw);
+    if (config.slug !== lp.slug)
+      return 'mode commit skipped: forge.config.json slug does not match';
+    if (config.mode !== 'disabled') {
+      guard(signal);
+      await deps.github.commitFiles({
+        repo: repo.name,
+        branch: repo.defaultBranch,
+        message: 'Disable the site (cut by FORGE)',
+        files: [
+          { path: SITE_CONFIG_PATH, content: serializeSiteConfig(withMode(raw, 'disabled')) },
+        ],
+        expectedHeadSha: head,
+      });
+    }
+    deps.modeChecked?.add(lp.id);
+    return undefined;
+  } catch (err) {
+    if (err instanceof StepAbortedError) throw err;
+    return `mode commit failed: ${sanitizeError(err)}`;
+  }
+}
+
+/** Cloudflare: the FORGE maintenance version, previews off and deleted, then the mode commit. */
+async function cutOnCloudflare(
+  deps: DisableDeps,
+  client: CutCloudflareClient,
+  lp: LaunchpadRecord,
+  signal: AbortSignal,
+): Promise<CutOutcome> {
+  const script = siteScript(lp.slug);
+  const state = await readCloudflareCutState(client, lp);
+  if (isCloudflareCut(state) || (state.production === 'absent' && state.previews.length === 0)) {
+    const note = await ensureDisabledMode(deps, lp, signal);
+    if (note !== undefined) {
+      deps.logger.warn({ launchpadId: lp.id, slug: lp.slug, note }, 'disabled launchpad: ' + note);
+    }
+    return state.production === 'absent'
+      ? { state: 'nothing-deployed' }
+      : { state: 'already-cut', how: 'maintenance' };
+  }
+
+  // 1. The maintenance version, unless production already serves this launchpad's cut.
+  if (state.production === 'other') {
+    guard(signal);
+    const version = await client.uploadMaintenanceVersion(script, lp.id);
+    // The team may have re-enabled the launchpad meanwhile: then nothing goes to production.
+    const current = await deps.store.getLaunchpad(lp.id);
+    if (!current || current.status !== 'disabled') return { state: 'not-disabled' };
+    guard(signal);
+    await deployVersionOnce(client, script, version.id, cutAnnotations(lp.id)['workers/message']);
+    if ((await productionState(client, lp)) !== 'cut') {
+      throw new PipelineError('production does not serve the maintenance version');
+    }
+  }
+
+  // 2. Native preview URLs off (old versions of lp-<slug> never served); workers.dev unchanged.
+  if (state.production !== 'absent') {
+    const setting = await client.getSubdomain(script);
+    if (setting.previewsEnabled) {
+      guard(signal);
+      await client.setSubdomain(script, { enabled: setting.enabled });
+    }
+  }
+
+  // 3. Every preview Worker of the launchpad.
+  const left: string[] = [];
+  for (const preview of await client.listPreviewScripts(lp.slug)) {
+    guard(signal);
+    try {
+      await client.deleteScript(preview.name);
+    } catch (err) {
+      if (err instanceof StepAbortedError) throw err;
+      left.push(preview.name);
+    }
+  }
+  if (left.length > 0) {
+    throw new PipelineError(
+      `${left.length} preview Worker(s) of the launchpad could not be deleted (${left.slice(0, 3).join(', ')})`,
+    );
+  }
+
+  // 4. The mode commit, once the site is down.
+  const note = await ensureDisabledMode(deps, lp, signal);
+  return {
+    state: 'cut',
+    how: state.production === 'absent' ? 'previews' : 'maintenance',
+    ...(note !== undefined ? { reason: note } : {}),
+  };
+}
+
+/** What `--reenable` needs: the sleep deps, Cloudflare hosting and the lookup by slug. */
+export interface ReenableDeps extends SleepDeps {
+  store: Pick<
+    SiteUpkeepStore,
+    | 'getLaunchpad'
+    | 'updateLaunchpad'
+    | 'findLaunchpadBySlug'
+    | 'listDormant'
+    | 'listWoken'
+    | 'listDisabled'
+    | 'hasJobActivity'
+  >;
+  cloudflare: SiteCloudflare;
+}
+
+/**
+ * Brings a cut site back (`pnpm --filter @forge/builder exec tsx src/index.ts --reenable <slug>`),
+ * once the team has set `launchpads.status` back to `live` by hand: `mode: live` committed on the
+ * default branch, the commit packaged, its version deployed on lp-<slug> (native preview URLs
+ * off), like a wake-up (sleep.ts). Refused while the launchpad is still disabled or while
+ * `deploys_paused` is set (read again before the commit, the version and the deployment).
+ * Idempotent: run again, it finds the site already serving the live commit.
+ */
+export async function reenableLaunchpad(
+  deps: ReenableDeps,
+  slug: string,
+  signal: AbortSignal = new AbortController().signal,
+): Promise<ModeChange> {
+  const lp = await deps.store.findLaunchpadBySlug(slug);
+  if (!lp) throw new PipelineError('no launchpad has this slug');
+  if (lp.status === 'disabled') {
+    throw new PipelineError(
+      'the launchpad is still disabled: set launchpads.status back to live first',
+    );
+  }
+  if (lp.status !== 'live') {
+    throw new PipelineError(`only a live launchpad is re-enabled (status ${lp.status})`);
+  }
+  return setLaunchpadMode(deps, lp.id, 'live', signal, { reenable: true });
 }
 
 async function safeAlert(
@@ -277,11 +585,11 @@ export async function enforceDisabledLaunchpads(
           );
           await safeAlert(
             deps,
-            outcome.how === 'maintenance' ? 'normal' : 'high',
+            outcome.how === 'paused' ? 'high' : 'normal',
             `site_cut:${lp.slug}`,
-            outcome.how === 'maintenance'
-              ? 'Disabled launchpad: maintenance page deployed and Vercel project paused'
-              : 'Disabled launchpad: Vercel project paused (the maintenance page could not be deployed)',
+            (deps.cloudflare !== undefined ? CLOUDFLARE_CUT_MESSAGES : VERCEL_CUT_MESSAGES)[
+              outcome.how
+            ],
             { launchpad: lp.slug, ...(outcome.reason ? { reason: outcome.reason } : {}) },
           );
         }

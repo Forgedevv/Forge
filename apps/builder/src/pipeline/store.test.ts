@@ -187,6 +187,71 @@ describe('launchpad store', () => {
     expect(stub.calls[1]!.query.get('id')).toBe(`gt.${LAUNCHPAD_ID}`);
   });
 
+  it('finds a launchpad by its slug, and refuses anything that is not a slug', async () => {
+    const stub = stubFetch([
+      {
+        method: 'GET',
+        path: '/rest/v1/launchpads',
+        handler: () => json([launchpadFixture()]),
+        times: 1,
+      },
+      { method: 'GET', path: '/rest/v1/launchpads', handler: () => json([]), times: 1 },
+      {
+        method: 'GET',
+        path: '/rest/v1/launchpads',
+        handler: () => json([launchpadFixture(), launchpadFixture({ id: 'other' })]),
+      },
+    ]);
+    const s = store(stub);
+    expect(await s.findLaunchpadBySlug('moonpad')).toMatchObject({ id: LAUNCHPAD_ID });
+    expect(stub.calls[0]!.query.get('slug')).toBe('eq.moonpad');
+    expect(await s.findLaunchpadBySlug('ghostpad')).toBeNull();
+    await expect(s.findLaunchpadBySlug('moonpad')).rejects.toThrow(/not unique/);
+    for (const bad of ['Moon', 'a,b', 'x', 'moonpad&status=eq.live', 'a'.repeat(33)]) {
+      await expect(s.findLaunchpadBySlug(bad)).rejects.toBeInstanceOf(StoreError);
+    }
+    expect(stub.calls).toHaveLength(3);
+  });
+
+  it('reads job states by id, in pages, and keeps only the ids asked for', async () => {
+    const ids = Array.from(
+      { length: 60 },
+      (_, i) => `aaaaaaaa-bbbb-4ccc-8ddd-${String(i).padStart(12, '0')}`,
+    );
+    const stub = stubFetch([
+      {
+        method: 'GET',
+        path: '/rest/v1/jobs',
+        handler: () =>
+          json([
+            {
+              id: ids[0],
+              status: 'failed',
+              failed_stage: 'deploy',
+              updated_at: '2026-10-01T00:00:00Z',
+            },
+            { id: 'bbbbbbbb-bbbb-4ccc-8ddd-000000000000', status: 'live' },
+          ]),
+        times: 1,
+      },
+      { method: 'GET', path: '/rest/v1/jobs', handler: () => json([]) },
+    ]);
+    const states = await store(stub).getJobStates([...ids, ids[0]!]);
+    expect(states).toEqual([
+      { id: ids[0], status: 'failed', failedStage: 'deploy', updatedAt: '2026-10-01T00:00:00Z' },
+    ]);
+    expect(stub.calls).toHaveLength(2);
+    expect(stub.calls[0]!.query.get('id')).toBe(`in.(${ids.slice(0, 50).join(',')})`);
+    expect(stub.calls[1]!.query.get('id')).toBe(`in.(${ids.slice(50).join(',')})`);
+    expect(stub.calls[0]!.query.get('select')).toBe('id,status,failed_stage,updated_at');
+    await expect(store(stub).getJobStates(['job-1'])).rejects.toThrow(/invalid job id/);
+    expect(await store(stub).getJobStates([])).toEqual([]);
+    const bad = stubFetch([
+      { method: 'GET', path: '/rest/v1/jobs', handler: () => json([{ id: ids[0] }]) },
+    ]);
+    await expect(store(bad).getJobStates([ids[0]!])).rejects.toThrow(/unexpected response/);
+  });
+
   it('counts a job that failed after approval as blocking activity', async () => {
     const stub = stubFetch([{ method: 'GET', path: '/rest/v1/jobs', handler: () => json([]) }]);
     await store(stub).hasJobActivity(LAUNCHPAD_ID, '2026-01-01T00:00:00.000Z');
