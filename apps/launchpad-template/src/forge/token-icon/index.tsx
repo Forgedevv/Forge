@@ -6,20 +6,15 @@ import { TokenIconInfo, TrenchesTokenIconContext, useTrenchesTokenIconContext } 
 import { Asset } from '@/components/Explore/types';
 import { cn } from '@/lib/utils';
 
-export const getBaseUrl = () => {
-  if (process.env.NODE_ENV === 'development') {
-    return `http://localhost:3000`;
-  } else {
-    let url = process.env.NEXT_PUBLIC_VERCEL_BRANCH_URL;
-
-    if (url?.includes('vercel.app')) {
-      url = `https://${process.env.NEXT_PUBLIC_VERCEL_BRANCH_URL}`;
-    } else {
-      url = `https://jup.ag`;
-    }
-
-    return typeof window === 'undefined' ? url : window.location.origin;
-  }
+/**
+ * Base URL that relative icon paths are resolved against: the page's own origin in the browser,
+ * `https://jup.ag` while rendering on the server (the upstream default), localhost in development.
+ * No host-specific variable is read (the former Vercel branch URL is gone): a static export on
+ * Cloudflare and a Vercel build resolve icons the same way.
+ */
+export const getBaseUrl = (): string => {
+  if (process.env.NODE_ENV === 'development') return 'http://localhost:3000';
+  return typeof window === 'undefined' ? 'https://jup.ag' : window.location.origin;
 };
 
 /**

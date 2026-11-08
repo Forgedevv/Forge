@@ -1,0 +1,17 @@
+# Dependencies and build output (Next, the Cloudflare static export, the FORGE site Worker bundle).
+node_modules/
+.next/
+out/
+.forge-worker/
+.turbo/
+coverage/
+*.tsbuildinfo
+# Local environment and secrets: never committed. FORGE injects the site's variables.
+.env*
+!.env.example
+.dev.vars*
+.wrangler/
+.vercel/
+.state/
+*.pem
+.DS_Store

@@ -6,7 +6,13 @@ import rootConfig from '../../eslint.config.js';
 export default [
   ...rootConfig,
   {
-    ignores: ['next-env.d.ts', 'src/components/AdvancedTradingView/charting_library.d.ts'],
+    ignores: [
+      'next-env.d.ts',
+      'src/components/AdvancedTradingView/charting_library.d.ts',
+      // Build output of the Cloudflare packaging (static export and Worker bundle).
+      'out/**',
+      '.forge-worker/**',
+    ],
   },
   {
     languageOptions: { globals: { ...globals.browser, ...globals.node } },

@@ -26,9 +26,18 @@
  * - `typescript` is added (the monorepo root provides it, a standalone repository does not);
  * - the monorepo root's `pnpm.overrides` are copied (a standalone repository is its own root, so the
  *   site installs the same patched transitive versions the template was tested with);
- * - `vercel.json` disables Git deployments, so a push to the template repository never deploys it;
+ * - `vercel.json` disables Git deployments, so a push to the template repository never deploys it
+ *   (kept while sites are still built on Vercel, removed with the Vercel host in CF-15);
  * - no `.npmrc` at all: no registry setting, no scope line and no token reach the template
  *   repository (a tracked `.npmrc` is always left out).
+ *
+ * What the output must hold for FORGE to package a site for Cloudflare Workers (design B): the
+ * FORGE site Worker and its build script (`src/forge/worker/`), the build target switch
+ * (`src/forge/next-config.ts`), the `build:worker` / `build:cloudflare` scripts and the exact
+ * `esbuild` dev dependency (`CLOUDFLARE_PACKAGING`); the run fails without them. It never holds
+ * Cloudflare tooling state or local secrets (`.wrangler/`, `.dev.vars*`, a wrangler config): the
+ * Worker's metadata and bindings are always built by the FORGE builder, never read from the
+ * repository.
  *
  * Usage:
  *   node scripts/prepare-template-repo.mjs --out <dir> --pin @forge/core=0.3.1 --pin @forge/shared=0.3.1
@@ -71,6 +80,9 @@ const EXCLUDED_PATHS = new Set([
   'src/pages/library.tsx',
   'src/pages/sections.tsx',
   'src/pages/examples.tsx',
+  // Build output of the Cloudflare packaging (static export, Worker bundle).
+  'out',
+  '.forge-worker',
 ]);
 const EXCLUDED_PATTERNS = [/\.tsbuildinfo$/, /\.(test|spec)\.[cm]?[jt]sx?$/];
 const KEPT_ENV_FILE = '.env.example';
@@ -79,12 +91,15 @@ const KEPT_ENV_FILE = '.env.example';
  * Denylist that always applies, at any depth, even to a file tracked by git by mistake. The output
  * never holds an `.npmrc`.
  */
-const DENIED_DIRECTORIES = new Set(['.claude', '.state']);
+const DENIED_DIRECTORIES = new Set(['.claude', '.state', '.wrangler']);
 const DENIED_FILE_PATTERNS = [
   /^\.npmrc$/i,
   /^CLAUDE.*\.md$/i,
   /^AGENTS\.md$/i,
   /^\.env(\..*)?$/i,
+  // Cloudflare: wrangler's local secrets and config (the builder builds the Worker metadata).
+  /^\.dev\.vars(\..*)?$/i,
+  /^wrangler\.(toml|json|jsonc)$/i,
   /\.pem$/i,
   /\.key$/i,
   /^id_/i,
@@ -131,6 +146,51 @@ export const SECRET_PATTERNS = [
       /(?:aws|r2|s3)[\w-]*(?:secret|access[_-]?key)[\w-]*["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{20,}/i,
   },
 ];
+
+/**
+ * What FORGE needs in a client repository to package the site for Cloudflare Workers (design B):
+ * these files, these `package.json` scripts and an exact `esbuild` dev dependency.
+ */
+export const CLOUDFLARE_PACKAGING = Object.freeze({
+  files: Object.freeze([
+    'next.config.ts',
+    'src/forge/next-config.ts',
+    'src/forge/site-runtime.ts',
+    'src/forge/worker/adapter.ts',
+    'src/forge/worker/build.mjs',
+    'src/forge/worker/index.ts',
+    'src/forge/worker/site-worker.ts',
+    'src/pages/api/coins.ts',
+    'src/pages/api/upload.ts',
+  ]),
+  scripts: Object.freeze({
+    'build:cloudflare': 'node src/forge/worker/build.mjs',
+    'build:worker': 'node src/forge/worker/build.mjs worker',
+  }),
+  devDependency: 'esbuild',
+});
+
+/** Throws unless the output can be packaged for Cloudflare (`CLOUDFLARE_PACKAGING`). */
+export function assertCloudflarePackaging(files, pkg) {
+  const present = new Set(files);
+  const missing = CLOUDFLARE_PACKAGING.files.filter((file) => !present.has(file));
+  if (missing.length > 0) {
+    throw new PrepareError(
+      `The Cloudflare packaging files are missing: ${missing.join(', ')}. Nothing was written.`,
+    );
+  }
+  for (const [name, command] of Object.entries(CLOUDFLARE_PACKAGING.scripts)) {
+    if (pkg.scripts?.[name] !== command) {
+      throw new PrepareError(`package.json must have the script ${name}: "${command}".`);
+    }
+  }
+  const esbuild = pkg.devDependencies?.[CLOUDFLARE_PACKAGING.devDependency];
+  if (typeof esbuild !== 'string' || !EXACT_VERSION.test(esbuild)) {
+    throw new PrepareError(
+      `package.json must pin ${CLOUDFLARE_PACKAGING.devDependency} to an exact version in devDependencies.`,
+    );
+  }
+}
 
 /** Dev dependencies that only the monorepo tests use. */
 const TEST_DEV_DEPENDENCIES = [
@@ -474,6 +534,8 @@ export function prepareTemplateRepo(options) {
     readFiles = readIndexFiles,
     // Versions of packages/core and packages/shared (tests give them for fixture folders).
     workspaceVersions = readWorkspaceVersions(sourceDir),
+    // Fixture folders of the tests are not complete sites.
+    requireCloudflarePackaging = sourceDir === SOURCE_DIR,
   } = options;
   if (options.registry !== undefined || options.scope !== undefined) {
     throw new PrepareError(REGISTRY_REMOVED);
@@ -521,6 +583,7 @@ export function prepareTemplateRepo(options) {
   if (files.some((rel) => rel.split('/').pop().toLowerCase() === '.npmrc')) {
     throw new PrepareError('An .npmrc would reach the template repository: nothing was written.');
   }
+  if (requireCloudflarePackaging) assertCloudflarePackaging(files, pkg);
 
   // Every output file is checked before anything is written.
   const findings = [];
