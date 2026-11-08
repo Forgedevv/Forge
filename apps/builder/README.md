@@ -14,7 +14,22 @@ as Worker assets, plus a small FORGE-written API Worker). `src/cloudflare/` hold
 FORGE maintenance and stub Workers, and the start-up checks. The token is used from the host only:
 the sandbox can neither receive it nor reach `api.cloudflare.com`. With
 `BUILDER_SITE_HOSTING=cloudflare` the builder checks the account at start-up (active token,
-`workers.dev` subdomain, zone); the pipeline still deploys on Vercel until it is switched over.
+`workers.dev` subdomain, zone) and the pipeline publishes on Cloudflare:
+
+- preview (`building`): the check build is the static export; the committed bytes are packaged
+  in a fresh folder (`src/sandbox/package.ts`, docker/README.md) and published on a Worker of
+  their own, `pv-<slug>-<12 random base32>`, annotated `forge1:<jobId>:<sha>`, probed over HTTPS
+  (exact CSP, `nosniff`, `noindex`) before `preview_url` is returned
+  (`src/pipeline/cloudflare-preview.ts`);
+- release (`deploying`): the approved commit is read from the preview Worker's annotation, the
+  release commit is packaged and deployed on `lp-<slug>` (launchpad and `deploys_paused` read
+  again right before), and `site_host` is the host derived from the slug
+  (`lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev`, or `<slug>.<CLIENTS_DOMAIN>` with a zone),
+  written right after the deployment, with no listing and no wait; the launchpad's previews are
+  then deleted (`src/pipeline/cloudflare-release.ts`).
+
+The sleep cycle and the cut of disabled sites still run on Vercel only: in Cloudflare mode they
+do not run (CF-10, CF-11), and the mode is refused on mainnet-beta.
 
 ## Vercel deployments
 
@@ -60,13 +75,13 @@ pnpm --filter @forge/builder site-test capture --out /abs/sitetest/neko
 Or everything at once: `site-test all --brief <file> --out <new folder>` (prepare, agent, scan,
 capture, review, scan, capture again, then prints where to look).
 
-| Command   | What it does                                                                                                                                                                                                   |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Command   | What it does                                                                                                                                                                                                  |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `prepare` | Standalone template into `<out>/site`, `forge.config.json` from the brief (other spec fields get valid dummies, a random owner key), baseline and prompts (`<out>/prompts`). The output folder must be empty. |
 | `agent`   | First pass with the local CLI, exact production argv (file tools only), model `claude-sonnet-5-5` (`--model`). Prints turns, cost, duration and summary; raw result in `<out>/agent-pass1.json`.              |
-| `scan`    | The production gate (`gateTree`: scan, `forge.config.json` check, file modes) against the baseline. It leaves out only what the tool itself created, and says so.                                              |
-| `serve`   | Links the template's installed dependencies into the site, writes a devnet `.env.local` whose RPC relay is a local proxy to `https://api.devnet.solana.com`, runs `next dev` (port 3100) until Ctrl+C.     |
-| `capture` | Runs the pipeline's capture script with a local Chrome or Edge on the site (starting `serve` if needed) into `<out>/capture-<time>/`, and checks the output like the pipeline.                              |
+| `scan`    | The production gate (`gateTree`: scan, `forge.config.json` check, file modes) against the baseline. It leaves out only what the tool itself created, and says so.                                             |
+| `serve`   | Links the template's installed dependencies into the site, writes a devnet `.env.local` whose RPC relay is a local proxy to `https://api.devnet.solana.com`, runs `next dev` (port 3100) until Ctrl+C.        |
+| `capture` | Runs the pipeline's capture script with a local Chrome or Edge on the site (starting `serve` if needed) into `<out>/capture-<time>/`, and checks the output like the pipeline.                                |
 | `review`  | Copies the latest capture into `.forge-review/`, runs the second pass with the review prompt, then removes `.forge-review/`.                                                                                  |
 
 Options: `--port` (default 3100), `--rpc-port` (default 3101), `--model`, `--agent-bin`,

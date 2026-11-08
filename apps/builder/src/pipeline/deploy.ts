@@ -10,10 +10,17 @@ import {
   recordVercelProject,
   safeAlert,
   say,
+  siteHostingOf,
   syncProjectEnv,
   vercelOf,
   type PipelineDeps,
 } from './context.js';
+import {
+  approvedCloudflarePreview,
+  finishCloudflareRelease,
+  releasedByJob,
+  releaseOnCloudflare,
+} from './cloudflare-release.js';
 import { PipelineError, PolicyViolationError } from './errors.js';
 import { STEP_EVENTS } from './messages.js';
 import { scanRelease } from './release-scan.js';
@@ -44,6 +51,12 @@ import type { BuildKind } from './build.js';
  * Every call is idempotent, so a re-run after a crash at any point converges: the merge answers
  * "already merged", Vercel returns the existing deployment of a commit, a promoted deployment is
  * not promoted again, an attached domain is reused. A failure is not retried automatically (D18).
+ *
+ * With Cloudflare hosting (`siteHosting: 'cloudflare'`) the checks, the merge and the mode commit
+ * are the same; the approved commit is read from the preview Worker's annotation, and the
+ * release commit is packaged and deployed on `lp-<slug>`, with a site host decided in advance
+ * from the slug (cloudflare-release.ts). A re-run after a crash past the deployment only ends
+ * the release (production already serves this job's annotated version).
  */
 export async function runDeployStep(
   deps: PipelineDeps,
@@ -52,9 +65,25 @@ export async function runDeployStep(
   kind: BuildKind,
 ): Promise<JobOutcome> {
   const { signal } = jobCtx;
-  const { launchpad, spec, repoName } = await loadLaunchpad(deps, job);
+  const lp = await loadLaunchpad(deps, job);
+  const { launchpad, spec, repoName } = lp;
   if (kind === 'modify' && launchpad.status === 'draft') {
     throw new PipelineError('a modification needs a launchpad that went live');
+  }
+  const cloudflare = siteHostingOf(deps) === 'cloudflare';
+  if (cloudflare) {
+    // A re-run after a crash past the deployment: the release already passed every check below.
+    const releasedSha = await releasedByJob(deps, job, spec.slug);
+    if (releasedSha !== null) {
+      jobCtx.logger.info(
+        jobFields(job, { sha: releasedSha }),
+        'production already serves this job: ending the release',
+      );
+      return finishCloudflareRelease(deps, job, jobCtx, lp, {
+        sha: releasedSha,
+        assetPath: null,
+      });
+    }
   }
   const repo = await deps.github.getRepo(repoName);
   if (!repo) throw new PipelineError('the launchpad repository does not exist');
@@ -64,19 +93,25 @@ export async function runDeployStep(
   const headSha = await deps.github.getBranchHead(repo.name, branch);
   if (headSha === null) throw new PipelineError('the job branch does not exist');
 
-  const vercel = vercelOf(deps);
-  guard(signal);
-  const { project } = await vercel.ensureProject({ slug: spec.slug });
-  if (!project.gitDeploymentsDisabled) {
-    throw new PipelineError('git-triggered deployments are not disabled on the Vercel project');
-  }
-  if (launchpad.vercel_project_id !== project.id) {
+  let project: { id: string; name: string } | null = null;
+  if (!cloudflare) {
     guard(signal);
-    await recordVercelProject(deps.store, launchpad, project.id);
+    const ensured = (await vercelOf(deps).ensureProject({ slug: spec.slug })).project;
+    if (!ensured.gitDeploymentsDisabled) {
+      throw new PipelineError('git-triggered deployments are not disabled on the Vercel project');
+    }
+    if (launchpad.vercel_project_id !== ensured.id) {
+      guard(signal);
+      await recordVercelProject(deps.store, launchpad, ensured.id);
+    }
+    project = ensured;
   }
 
-  // What the client approved: the commit of the preview deployment they were shown.
-  const previewSha = await approvedPreviewCommit(deps, job, project.id);
+  // What the client approved: the commit of the preview they were shown.
+  const previewSha =
+    project === null
+      ? await approvedCloudflarePreview(deps, job, spec.slug)
+      : await approvedPreviewCommit(deps, job, project.id);
 
   // What is about to be released: the pinned commit, checked against the default branch.
   const branchText = await deps.github.readFile(repo.name, SITE_CONFIG_PATH, headSha);
@@ -221,8 +256,17 @@ export async function runDeployStep(
     releaseSha = commit.commitSha;
   }
 
+  if (project === null) {
+    return releaseOnCloudflare(deps, job, jobCtx, lp, {
+      repo: repo.name,
+      releaseSha,
+      poolKeys: poolConfigKeys(released.onchain),
+    });
+  }
+
   // Production deployment of exactly that commit, then promotion. The deployment is staged
   // (vercel.ts): the production domains only move with the promotion, after the re-read below.
+  const vercel = vercelOf(deps);
   await syncProjectEnv(deps, signal, project.id, spec.slug, poolConfigKeys(released.onchain));
   guard(signal);
   const deployment = await vercel.createDeployment({

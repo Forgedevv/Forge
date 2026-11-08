@@ -233,6 +233,18 @@ describe('Cloudflare hosting settings', () => {
     );
   });
 
+  it('are refused on mainnet-beta until the cut and the sleep cycle run on Cloudflare', () => {
+    const mainnet = {
+      SOLANA_CLUSTER: 'mainnet-beta',
+      TELEGRAM_BOT_TOKEN: 'telegram-bot-token',
+      TELEGRAM_CHAT_ID: '-100123',
+    };
+    expect(() => checkStartupConfig(baseEnv(mainnet))).not.toThrow(/BUILDER_SITE_HOSTING/);
+    expect(errorOf(() => checkStartupConfig(baseEnv({ ...mainnet, ...CF_ENV })))).toMatch(
+      /BUILDER_SITE_HOSTING=cloudflare is refused on mainnet-beta .*CF-10, CF-11/,
+    );
+  });
+
   it('checks the account and logs what it checked, never the token', async () => {
     const stub = stubFetch(cloudflareRoutes());
     const lines: Array<{ obj: object; msg: string | undefined }> = [];
@@ -592,6 +604,61 @@ describe('builder process', () => {
       // Nothing else ran: no sandbox cleanup, no database call.
       expect(docker.calls).toEqual([]);
       expect(stub.calls.some((c) => c.path.startsWith('/rest/'))).toBe(false);
+    }
+  });
+
+  it('in Cloudflare mode, starts without any Vercel setting and without the Vercel upkeep', async () => {
+    jobsRoot = await mkdtemp(path.join(tmpdir(), 'forge-builder-start-'));
+    const stub = stubFetch([
+      { method: 'POST', path: '/rest/v1/rpc/fail_stale_jobs', handler: () => json([]) },
+      { method: 'POST', path: '/rest/v1/rpc/take_post_approval_job', handler: () => json([]) },
+      { method: 'POST', path: '/rest/v1/rpc/take_build_job', handler: () => json([]) },
+      { method: 'GET', path: '/rest/v1/flags', handler: () => json([]) },
+      { method: 'GET', path: '/rest/v1/launchpads', handler: () => json([]) },
+      { method: 'GET', path: '/rest/v1/jobs', handler: () => json([]) },
+      { method: 'GET', path: '/v1/health', handler: () => json({ ok: true, cluster: 'devnet' }) },
+      ...cloudflareRoutes(),
+    ]);
+    vi.stubGlobal('fetch', stub.fetch);
+    const warnings: string[] = [];
+    const logger = {
+      ...silentLogger(),
+      warn: (_o: object, msg?: string) => warnings.push(msg ?? ''),
+    };
+    const builder = await startBuilder({
+      env: {
+        ...sandboxEnv(jobsRoot),
+        ...CF_ENV,
+        VERCEL_TOKEN: undefined,
+        VERCEL_TEAM_ID: undefined,
+      },
+      logger,
+      handleSignals: false,
+      spawn: fakeDocker().spawn,
+      gatewayPort: 0,
+    });
+    try {
+      expect(builder.scheduler).toBeUndefined();
+      expect(warnings.join('\n')).toMatch(/not ported yet \(CF-10, CF-11\)/);
+      for (
+        let i = 0;
+        i < 100 && stub.find('POST', '/rest/v1/rpc/take_build_job').length === 0;
+        i++
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(stub.find('POST', '/rest/v1/rpc/take_build_job').length).toBeGreaterThan(0);
+      // Only the database, the signer and the Cloudflare checks: no Vercel call, no Vercel sweep.
+      const others = stub.calls.filter(
+        (c) =>
+          !c.path.startsWith('/rest/') &&
+          c.path !== '/v1/health' &&
+          !c.path.startsWith('/client/v4/'),
+      );
+      expect(others.map((c) => c.path)).toEqual([]);
+      expect(stub.find('GET', '/rest/v1/launchpads')).toEqual([]);
+    } finally {
+      await builder.stop();
     }
   });
 
