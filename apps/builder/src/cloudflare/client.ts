@@ -134,6 +134,78 @@ export function isCloudflareError(err: unknown, apiCode?: string): err is Servic
   );
 }
 
+/**
+ * Requests the builder sends to the Cloudflare API at most: Cloudflare allows 1 200 requests per
+ * 5 minutes per token; FORGE keeps 1 000, so the jobs, the sweeps and the sleep cycle together
+ * never hit the limit (a 429 is only retried on idempotent calls). `burst` requests may go at
+ * once; past it a call waits for its turn (it is never refused).
+ */
+export const API_REQUEST_BUDGET = { requests: 1_000, perMs: 5 * 60_000, burst: 200 } as const;
+
+export interface RequestBudgetRule {
+  requests: number;
+  perMs: number;
+  burst: number;
+}
+
+/** A token bucket shared by every call of one client: `take` waits until a request may go. */
+export class RequestBudget {
+  private tokens: number;
+  private updated: number;
+  private readonly rate: number;
+  private readonly capacity: number;
+
+  constructor(
+    rule: RequestBudgetRule,
+    private readonly now: () => number,
+    private readonly sleep: (ms: number) => Promise<void>,
+  ) {
+    if (
+      !(rule.requests > 0) ||
+      !(rule.perMs > 0) ||
+      !(rule.burst >= 1) ||
+      !Number.isFinite(rule.requests / rule.perMs)
+    ) {
+      throw cfError('invalid_input', 'invalid Cloudflare request budget');
+    }
+    this.rate = rule.requests / rule.perMs;
+    this.tokens = rule.burst;
+    this.capacity = rule.burst;
+    this.updated = now();
+  }
+
+  /** Time added to `now()` when a wait went by on a clock that did not move (tests). */
+  private skew = 0;
+
+  private clock(): number {
+    return this.now() + this.skew;
+  }
+
+  /**
+   * Waits (when needed) until one more request fits in the budget, then spends it. Refills only
+   * with the time that went by: concurrent waiters share it, never count it twice.
+   */
+  async take(): Promise<void> {
+    for (;;) {
+      const t = this.clock();
+      this.tokens = Math.min(
+        this.capacity,
+        this.tokens + Math.max(0, t - this.updated) * this.rate,
+      );
+      this.updated = Math.max(this.updated, t);
+      if (this.tokens >= 1) {
+        this.tokens -= 1;
+        return;
+      }
+      const wait = Math.ceil((1 - this.tokens) / this.rate);
+      await this.sleep(wait);
+      // A clock that did not move during the wait (tests) still lets the wait count.
+      const behind = t + wait - this.clock();
+      if (behind > 0) this.skew += behind;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------------------------
@@ -172,6 +244,8 @@ export interface CloudflareClientOptions {
   maxRetryWaitMs?: number;
   /** Per-request timeout. Default 60 s (a version upload carries the whole bundle). */
   timeoutMs?: number;
+  /** Pacing of every call (`API_REQUEST_BUDGET` by default); null: none (tests). */
+  requestBudget?: RequestBudgetRule | null;
   onRetry?: (event: RetryEvent) => void;
 }
 
@@ -610,6 +684,15 @@ export function createCloudflareClient(opts: CloudflareClientOptions): Cloudflar
   });
 
   const bearer = async (): Promise<string> => `Bearer ${token}`;
+  // One budget for every call of this client (the builder makes one client for the process).
+  const budget =
+    opts.requestBudget === null
+      ? null
+      : new RequestBudget(
+          opts.requestBudget ?? API_REQUEST_BUDGET,
+          opts.now ?? Date.now,
+          opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+        );
 
   /** Removes the token (and anything credential-shaped) from a text before it leaves the client. */
   function scrub(text: string, extra: readonly string[] = []): string {
@@ -630,6 +713,7 @@ export function createCloudflareClient(opts: CloudflareClientOptions): Cloudflar
     const { sessionJwt, ...rest } = req;
     const replayable =
       rest.method === 'GET' || rest.method === 'DELETE' || rest.idempotent === true;
+    await budget?.take();
     try {
       return await http.request({
         ...rest,

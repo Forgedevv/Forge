@@ -5,7 +5,13 @@ import {
   isCloudflareError,
   type CloudflareClient,
 } from './cloudflare/client.js';
-import { CUT_TAG, cutAnnotations, parseVersionMessage, siteScript } from './cloudflare/names.js';
+import {
+  CUT_TAG,
+  cutAnnotations,
+  parseVersionMessage,
+  previewSlugOf,
+  siteScript,
+} from './cloudflare/names.js';
 import { repoNameForSlug, type GithubClient } from './github.js';
 import type { SiteCloudflare } from './pipeline/cloudflare-mode.js';
 import { deployVersionOnce } from './pipeline/cloudflare-site.js';
@@ -74,6 +80,11 @@ import { sanitizeError } from './worker/messages.js';
  * token writes annotations), native preview URLs are off, no `pv-<slug>-*` is left. A launchpad
  * with no production Worker and no preview has nothing deployed. The team re-enables a site with
  * `--reenable <slug>` (`reenableLaunchpad`, after setting the status back to `live`).
+ *
+ * API budget: a sweep pass lists the account's preview Workers once (at its first disabled
+ * launchpad) and gives each cut its own previews from that listing, instead of one full listing
+ * per launchpad and per step; the Cloudflare client paces every call within the token's rate
+ * limit (`API_REQUEST_BUDGET`).
  */
 
 /** Cloudflare calls of the cut. */
@@ -86,6 +97,7 @@ export type CutCloudflareClient = Pick<
   | 'getSubdomain'
   | 'setSubdomain'
   | 'listPreviewScripts'
+  | 'listScripts'
   | 'deleteScript'
 >;
 
@@ -264,16 +276,26 @@ async function deployMaintenance(
   return 'deployed';
 }
 
+/** Options of one cut. */
+export interface CutOptions {
+  /**
+   * Cloudflare: the launchpad's preview Workers, from the sweep's one listing of the account for
+   * the pass. Absent: the cut lists them itself (twice: before and after the maintenance version).
+   */
+  previews?: readonly string[];
+}
+
 /** Makes the deployed site of one disabled launchpad cut. Throws when even the pause fails. */
 export async function cutDisabledLaunchpad(
   deps: CutDeps,
   launchpadId: string,
   signal: AbortSignal = new AbortController().signal,
+  opts: CutOptions = {},
 ): Promise<CutOutcome> {
   const lp = await deps.store.getLaunchpad(launchpadId);
   if (!lp || lp.status !== 'disabled') return { state: 'not-disabled' };
   if (deps.cloudflare !== undefined)
-    return cutOnCloudflare(deps, deps.cloudflare.client, lp, signal);
+    return cutOnCloudflare(deps, deps.cloudflare.client, lp, signal, opts.previews);
   const vercel = deps.vercel;
   if (vercel === undefined) throw new PipelineError('no site hosting is configured');
   return cutOnVercel({ ...deps, vercel }, lp, signal);
@@ -361,10 +383,15 @@ export interface CloudflareCutState {
   previews: string[];
 }
 
-/** Reads what a cut needs to know about one launchpad on Cloudflare. */
+/**
+ * Reads what a cut needs to know about one launchpad on Cloudflare. `knownPreviews`: the
+ * launchpad's preview Workers as the sweep listed them for the whole pass (one account listing
+ * per pass, not one per launchpad); absent, they are listed here.
+ */
 export async function readCloudflareCutState(
   client: CutCloudflareClient,
   lp: Pick<LaunchpadRecord, 'id' | 'slug'>,
+  knownPreviews?: readonly string[],
 ): Promise<CloudflareCutState> {
   const production = await productionState(client, lp);
   let previewsEnabled = false;
@@ -376,7 +403,10 @@ export async function readCloudflareCutState(
       if (!isCloudflareError(err, CF_SCRIPT_NOT_FOUND)) throw err;
     }
   }
-  const previews = (await client.listPreviewScripts(lp.slug)).map((s) => s.name);
+  const previews =
+    knownPreviews !== undefined
+      ? [...knownPreviews]
+      : (await client.listPreviewScripts(lp.slug)).map((s) => s.name);
   return { production, previewsEnabled, previews };
 }
 
@@ -442,9 +472,10 @@ async function cutOnCloudflare(
   client: CutCloudflareClient,
   lp: LaunchpadRecord,
   signal: AbortSignal,
+  knownPreviews: readonly string[] | undefined,
 ): Promise<CutOutcome> {
   const script = siteScript(lp.slug);
-  const state = await readCloudflareCutState(client, lp);
+  const state = await readCloudflareCutState(client, lp, knownPreviews);
   if (isCloudflareCut(state) || (state.production === 'absent' && state.previews.length === 0)) {
     const note = await ensureDisabledMode(deps, lp, signal);
     if (note !== undefined) {
@@ -478,15 +509,20 @@ async function cutOnCloudflare(
     }
   }
 
-  // 3. Every preview Worker of the launchpad.
+  // 3. Every preview Worker of the launchpad (listed again unless the sweep listed them for the
+  // pass: one created since is deleted by the next pass).
   const left: string[] = [];
-  for (const preview of await client.listPreviewScripts(lp.slug)) {
+  const previews =
+    knownPreviews !== undefined
+      ? state.previews
+      : (await client.listPreviewScripts(lp.slug)).map((p) => p.name);
+  for (const preview of previews) {
     guard(signal);
     try {
-      await client.deleteScript(preview.name);
+      await client.deleteScript(preview);
     } catch (err) {
       if (err instanceof StepAbortedError) throw err;
-      left.push(preview.name);
+      left.push(preview);
     }
   }
   if (left.length > 0) {
@@ -620,6 +656,31 @@ export async function enforceDisabledLaunchpads(
 ): Promise<DisableSweepResult> {
   const result: DisableSweepResult = { cut: [], alreadyCut: 0, nothingDeployed: 0, failed: [] };
   const size = Math.max(1, Math.trunc(deps.pageSize ?? 50));
+  // Cloudflare: the account's preview Workers, listed once for the whole pass (at the first
+  // disabled launchpad), shared by every cut; null when the listing failed (each cut then lists).
+  let passPreviews: Map<string, string[]> | null | undefined;
+  const previewsOf = async (slug: string): Promise<CutOptions> => {
+    const client = deps.cloudflare?.client;
+    if (client === undefined) return {};
+    if (passPreviews === undefined) {
+      try {
+        passPreviews = new Map();
+        for (const script of await client.listScripts({ prefix: 'pv-' })) {
+          const owner = previewSlugOf(script.name);
+          if (owner === null) continue;
+          passPreviews.set(owner, [...(passPreviews.get(owner) ?? []), script.name]);
+        }
+      } catch (err) {
+        if (err instanceof StepAbortedError) throw err;
+        passPreviews = null;
+        deps.logger.warn(
+          { error: sanitizeError(err) },
+          'could not list the preview Workers for the disabled sweep: each cut lists its own',
+        );
+      }
+    }
+    return passPreviews === null ? {} : { previews: passPreviews.get(slug) ?? [] };
+  };
   let after: string | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
     guard(signal);
@@ -627,7 +688,7 @@ export async function enforceDisabledLaunchpads(
     for (const lp of rows) {
       guard(signal);
       try {
-        const outcome = await cutDisabledLaunchpad(deps, lp.id, signal);
+        const outcome = await cutDisabledLaunchpad(deps, lp.id, signal, await previewsOf(lp.slug));
         if (outcome.state === 'already-cut') result.alreadyCut += 1;
         else if (outcome.state === 'nothing-deployed') result.nothingDeployed += 1;
         else if (outcome.state === 'cut') {

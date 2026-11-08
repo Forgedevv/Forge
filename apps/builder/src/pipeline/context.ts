@@ -70,6 +70,7 @@ export type PipelineCloudflareClient = Pick<
   // The cut of a launchpad disabled during a release (disable.ts `cutIfDisabledAfterDeploy`).
   | 'uploadMaintenanceVersion'
   | 'getSubdomain'
+  | 'listScripts'
 >;
 
 export type PackageSiteFn = (

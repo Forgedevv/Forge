@@ -375,6 +375,35 @@ describe('cloudflare: cut of a disabled launchpad', () => {
     expect(h.cf.scripts.has(FOREIGN_PREVIEW)).toBe(false);
   });
 
+  it('lists the preview Workers of the account once per pass, shared by every cut', async () => {
+    const h = await setup();
+    h.store.add(launchpadFixture({ id: OTHER_ID, slug: 'otherpad', status: 'disabled' }));
+    h.cf.seedVersion('lp-otherpad', jobAnnotations(MODIFY_JOB_ID, 'b'.repeat(40)));
+    h.deps.pageSize = 1;
+    const result = await enforceDisabledLaunchpads(h.deps);
+    expect(result.cut.map((c) => c.slug).sort()).toEqual(['moonpad', 'otherpad']);
+    expect(h.cf.count('listScripts')).toBe(1);
+    expect(h.cf.count('listPreviewScripts')).toBe(0);
+    expectCut(h);
+    // Each cut got its own previews from the one listing.
+    expect(h.cf.deleted.sort()).toEqual(
+      [PREVIEW_A, PREVIEW_B, STUB_PREVIEW, FOREIGN_PREVIEW].sort(),
+    );
+    // A pass with nothing disabled lists nothing.
+    for (const id of [LAUNCHPAD_ID, OTHER_ID]) h.store.setStatus(id, 'live');
+    await enforceDisabledLaunchpads(h.deps);
+    expect(h.cf.count('listScripts')).toBe(1);
+  });
+
+  it('lets each cut list its own previews when the pass listing fails', async () => {
+    const h = await setup();
+    h.cf.fail('listScripts');
+    const result = await enforceDisabledLaunchpads(h.deps);
+    expect(result).toMatchObject({ cut: [{ slug: 'moonpad', how: 'maintenance' }], failed: [] });
+    expectCut(h);
+    expect(h.cf.count('listPreviewScripts')).toBeGreaterThan(0);
+  });
+
   it('stops before the next side effect when aborted', async () => {
     const h = await setup();
     const controller = new AbortController();

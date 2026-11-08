@@ -46,6 +46,7 @@ export type ModeCloudflareClient = Pick<
   | 'getSubdomain'
   | 'uploadMaintenanceVersion'
   | 'listPreviewScripts'
+  | 'listScripts'
   | 'deleteScript'
 >;
 

@@ -6,6 +6,7 @@ import { ServiceError, type RetryEvent } from '../http.js';
 import { clientProjectVars, pickProjectEnv, siteWorkerBindings } from '../site-env.js';
 import { assetHash, siteAssetsConfig, type AssetFile } from './assets.js';
 import {
+  API_REQUEST_BUDGET,
   ASSETS_BINDING,
   cloudflareSettingsFromEnv,
   createCloudflareClient,
@@ -104,6 +105,77 @@ function siteVersion(over: Partial<VersionInput> = {}): VersionInput {
     ...over,
   };
 }
+
+describe('request budget (the token rate limit)', () => {
+  const subdomain = {
+    method: 'GET',
+    path: `${A}/workers/subdomain`,
+    handler: () => ok({ subdomain: 'forgesites' }),
+  } as const;
+
+  it('keeps every client below the Cloudflare limit of 1 200 requests per 5 minutes', () => {
+    const perFiveMinutes = (API_REQUEST_BUDGET.requests / API_REQUEST_BUDGET.perMs) * 300_000;
+    expect(perFiveMinutes).toBeLessThan(1_200);
+    expect(API_REQUEST_BUDGET.burst).toBeLessThan(1_200);
+  });
+
+  it('paces calls past the burst, waiting rather than failing', async () => {
+    let now = 0;
+    const waits: number[] = [];
+    const { client, stub } = make([subdomain], {
+      now: () => now,
+      sleep: async (ms) => {
+        waits.push(ms);
+        now += ms;
+      },
+      requestBudget: { requests: 2, perMs: 1_000, burst: 2 },
+    });
+    for (let i = 0; i < 4; i++) expect(await client.getAccountSubdomain()).toBe('forgesites');
+    expect(stub.calls).toHaveLength(4);
+    expect(waits).toEqual([500, 500]);
+    // Time passing refills the budget.
+    now += 1_000;
+    waits.length = 0;
+    await client.getAccountSubdomain();
+    await client.getAccountSubdomain();
+    expect(waits).toEqual([]);
+  });
+
+  it('terminates with a clock that never moves (the wait itself refills)', async () => {
+    const { client } = make([subdomain], {
+      now: () => 0,
+      sleep: async () => undefined,
+      requestBudget: { requests: 1, perMs: 100, burst: 1 },
+    });
+    for (let i = 0; i < 5; i++) await client.getAccountSubdomain();
+  });
+
+  it('shares one budget between concurrent calls, and can be turned off', async () => {
+    let now = 0;
+    const waits: number[] = [];
+    const paced = make([subdomain], {
+      now: () => now,
+      sleep: async (ms) => {
+        waits.push(ms);
+        now += ms;
+      },
+      requestBudget: { requests: 1, perMs: 100, burst: 1 },
+    });
+    await Promise.all([1, 2, 3].map(() => paced.client.getAccountSubdomain()));
+    expect(paced.stub.calls).toHaveLength(3);
+    expect(waits.length).toBeGreaterThanOrEqual(2);
+    const free = make([subdomain], {
+      sleep: async (ms) => {
+        throw new Error(`no wait expected (${ms} ms)`);
+      },
+      requestBudget: null,
+    });
+    for (let i = 0; i < 300; i++) await free.client.getAccountSubdomain();
+    expect(() => make([], { requestBudget: { requests: 0, perMs: 1_000, burst: 1 } })).toThrow(
+      /request budget/,
+    );
+  });
+});
 
 describe('client options', () => {
   it('reads the Cloudflare settings, naming invalid variables only', () => {
