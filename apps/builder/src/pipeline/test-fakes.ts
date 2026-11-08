@@ -39,10 +39,14 @@ import {
   type WorkerVersion,
   type WorkerVersionDetail,
 } from '../cloudflare/client.js';
+import { MAINTENANCE_WORKER } from '../cloudflare/maintenance.js';
 import {
   assertForgeScriptName,
+  cutAnnotations,
+  isForgeScriptName,
   isPreviewOf,
   previewSlugOf,
+  siteSlugOf,
   STUB_ANNOTATIONS,
   type VersionAnnotations,
 } from '../cloudflare/names.js';
@@ -85,8 +89,9 @@ import {
   type BuilderLaunchpadStatus,
   type LaunchpadPatch,
   type LaunchpadRecord,
+  type JobState,
   type LaunchpadWriteOptions,
-  type SleepStore,
+  type SiteUpkeepStore,
 } from './store.js';
 
 // ---------------------------------------------------------------------------------------------
@@ -1174,6 +1179,8 @@ export interface FakeVersion {
 
 interface FakeScript {
   name: string;
+  /** Creation time Cloudflare lists (`created_on`); undefined: not given. */
+  createdOn?: string;
   versions: Map<string, FakeVersion>;
   /** Newest first. */
   deployments: WorkerDeployment[];
@@ -1256,10 +1263,16 @@ export class FakeCloudflare extends Recorder implements PipelineCloudflareClient
   }
 
   /** A version of a FORGE job, uploaded and deployed directly (tests set up an account state). */
-  seedVersion(name: string, annotations: VersionAnnotations, deploy = true): string {
+  seedVersion(
+    name: string,
+    annotations: VersionAnnotations,
+    deploy = true,
+    createdOn?: string,
+  ): string {
     if (!this.scripts.has(name)) {
       this.scripts.set(name, {
         name,
+        ...(createdOn !== undefined ? { createdOn } : {}),
         versions: new Map(),
         deployments: [],
         subdomain: { enabled: true, previewsEnabled: false },
@@ -1280,8 +1293,49 @@ export class FakeCloudflare extends Recorder implements PipelineCloudflareClient
 
   listPreviewScripts(slug: string): Promise<ScriptSummary[]> {
     return this.around('listPreviewScripts', () =>
-      this.previewsOf(slug).map((name) => ({ name, createdOn: undefined, modifiedOn: undefined })),
+      this.previewsOf(slug).map((name) => ({
+        name,
+        createdOn: this.scripts.get(name)?.createdOn,
+        modifiedOn: undefined,
+      })),
     );
+  }
+
+  /** FORGE Workers of the account (the client never returns another script). */
+  listScripts(opts: { prefix?: string } = {}): Promise<ScriptSummary[]> {
+    return this.around('listScripts', () =>
+      [...this.scripts.values()]
+        .filter(
+          (s) =>
+            isForgeScriptName(s.name) &&
+            (opts.prefix === undefined || s.name.startsWith(opts.prefix)),
+        )
+        .map((s) => ({ name: s.name, createdOn: s.createdOn, modifiedOn: undefined }))
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+    );
+  }
+
+  getSubdomain(name: string): Promise<ScriptSubdomain> {
+    return this.around('getSubdomain', () => ({ ...this.script(name).subdomain }));
+  }
+
+  /** Like the real client: the FORGE maintenance module, no binding, no asset, cut annotations. */
+  uploadMaintenanceVersion(name: string, launchpadId: string): Promise<WorkerVersion> {
+    return this.around('uploadMaintenanceVersion', () => {
+      if (siteSlugOf(name) === null) {
+        throw new ServiceError('cloudflare', 'invalid_input', 'production Worker only');
+      }
+      const s = this.script(name);
+      const id = this.newId();
+      s.versions.set(id, {
+        id,
+        annotations: cutAnnotations(launchpadId),
+        bindings: [],
+        modules: [{ name: MAINTENANCE_WORKER.name, content: String(MAINTENANCE_WORKER.content) }],
+        assets: null,
+      });
+      return { id, number: s.versions.size, startupTimeMs: 1 };
+    });
   }
 
   ensureScript(name: string): Promise<{ created: boolean }> {
@@ -1548,13 +1602,15 @@ export class FakeSigner extends Recorder implements PipelineSigner {
 }
 
 export interface FakeJobActivity {
+  /** Job id (the preview sweep reads jobs by id). */
+  id?: string;
   launchpadId: string;
   status: string;
   updatedAt: string;
   failedStage?: string | null;
 }
 
-export class FakeStore extends Recorder implements SleepStore {
+export class FakeStore extends Recorder implements SiteUpkeepStore {
   readonly launchpads = new Map<string, LaunchpadRecord>();
   readonly jobs: FakeJobActivity[] = [];
 
@@ -1654,6 +1710,26 @@ export class FakeStore extends Recorder implements SleepStore {
             (j.status === 'failed' &&
               (BLOCKING_FAILED_STAGES as readonly string[]).includes(j.failedStage ?? ''))),
       ),
+    );
+  }
+
+  findLaunchpadBySlug(slug: string): Promise<LaunchpadRecord | null> {
+    return this.around('findLaunchpadBySlug', () => {
+      const lp = [...this.launchpads.values()].find((l) => l.slug === slug);
+      return lp ? structuredClone(lp) : null;
+    });
+  }
+
+  getJobStates(ids: readonly string[]): Promise<JobState[]> {
+    return this.around('getJobStates', () =>
+      this.jobs
+        .filter((j) => j.id !== undefined && ids.includes(j.id))
+        .map((j) => ({
+          id: j.id!,
+          status: j.status,
+          failedStage: j.failedStage ?? null,
+          updatedAt: j.updatedAt,
+        })),
     );
   }
 

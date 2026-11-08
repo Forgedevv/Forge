@@ -22,11 +22,12 @@ import {
   siteWorkerBindings,
 } from '../site-env.js';
 import type { JobRow } from '@forge/shared';
-import type { JobContext } from '../worker.js';
+import type { JobContext, WorkerLogger } from '../worker.js';
 import {
   cloudflareOf,
   guard,
   jobFields,
+  type PackageSiteFn,
   type PipelineCloudflareClient,
   type PipelineDeps,
 } from './context.js';
@@ -94,69 +95,114 @@ function toWorkdirFiles(files: readonly (RepoFile | WorkdirFile)[]): WorkdirFile
   }));
 }
 
+/** What a packaging needs besides the files: the sandbox, and whom the folder is for. */
+export interface PackagingInput {
+  packageSite: PackageSiteFn;
+  runner: SandboxRunner;
+  /** Owner of the folder when the builder runs as root (the sandbox writes as this uid). */
+  sandboxUid?: number;
+  sandboxGid?: number;
+  /**
+   * Folder name and sandbox label: the job id, or `site-<launchpadId>` for a packaging of the
+   * site upkeep (sleep, wake-up, re-enable), which has no job.
+   */
+  folderId: string;
+  attempt: number;
+  signal: AbortSignal;
+  logger: WorkerLogger;
+  /** Fields of every log line. */
+  fields: Readonly<Record<string, unknown>>;
+}
+
 /**
  * Packages the files of one commit (scanned bytes, or a commit read back from GitHub) in a fresh
- * job folder (sandbox/package.ts): the Worker module and the assets of the site, or a
+ * folder (sandbox/package.ts): the Worker module and the assets of the site, or a
  * `SiteBuildError`. The folder is always removed, `.env.production` with it.
  */
-export async function packageCommit(
-  deps: PipelineDeps,
-  job: JobRow,
-  jobCtx: JobContext,
+export async function packageFiles(
+  input: PackagingInput,
   files: readonly (RepoFile | WorkdirFile)[],
   vars: Readonly<Record<string, string>>,
 ): Promise<PackagedSite> {
-  const cf = cloudflareOf(deps);
-  const { signal } = jobCtx;
-  const log = jobCtx.logger;
+  const { signal, logger: log } = input;
   const owner = {
-    ...(deps.config.sandboxUid !== undefined ? { uid: deps.config.sandboxUid } : {}),
-    ...(deps.config.sandboxGid !== undefined ? { gid: deps.config.sandboxGid } : {}),
+    ...(input.sandboxUid !== undefined ? { uid: input.sandboxUid } : {}),
+    ...(input.sandboxGid !== undefined ? { gid: input.sandboxGid } : {}),
   };
   // Built before the folder: a variable that cannot be written refuses the packaging at once.
   const envFile = siteEnvProductionFile(vars);
   guard(signal);
   const workdir = await createWorkdir({
-    jobsRoot: deps.runner.config.jobsRoot,
-    jobId: job.id,
-    attempt: job.attempts,
+    jobsRoot: input.runner.config.jobsRoot,
+    jobId: input.folderId,
+    attempt: input.attempt,
     ...owner,
   });
   try {
     await writeWorkdirFiles(workdir, toWorkdirFiles(files), owner);
     // Each sandbox run checks the signal first.
     const runner: SandboxRunner = {
-      config: deps.runner.config,
-      cleanupStale: () => deps.runner.cleanupStale(),
+      config: input.runner.config,
+      cleanupStale: () => input.runner.cleanupStale(),
       run: (options) => {
         guard(signal);
-        return deps.runner.run(options);
+        return input.runner.run(options);
       },
     };
-    const packaged = await cf.packageSite(runner, workdir, { jobId: job.id, envFile, signal });
+    const packaged = await input.packageSite(runner, workdir, {
+      jobId: input.folderId,
+      envFile,
+      signal,
+    });
     guard(signal);
     if (!packaged.ok || packaged.site === null) {
       throw new SiteBuildError(packaged.failedStep, logTail(packaged.logs));
     }
     const site = packaged.site;
     log.info(
-      jobFields(job, {
+      {
+        ...input.fields,
         workerBytes: site.workerBytes,
         workerSha256: site.workerSha256,
         assets: site.assets.length,
         assetBytes: site.assetBytes,
-      }),
+      },
       'site packaged',
     );
     return site;
   } finally {
-    await removeWorkdir(workdir, deps.runner.config.jobsRoot).catch((err: unknown) =>
+    await removeWorkdir(workdir, input.runner.config.jobsRoot).catch((err: unknown) =>
       log.warn(
-        jobFields(job, { error: err instanceof Error ? err.name : 'unknown' }),
+        { ...input.fields, error: err instanceof Error ? err.name : 'unknown' },
         'could not remove the packaging folder',
       ),
     );
   }
+}
+
+/** `packageFiles` for a job: its folder, its signal, its log fields. */
+export function packageCommit(
+  deps: PipelineDeps,
+  job: JobRow,
+  jobCtx: JobContext,
+  files: readonly (RepoFile | WorkdirFile)[],
+  vars: Readonly<Record<string, string>>,
+): Promise<PackagedSite> {
+  return packageFiles(
+    {
+      packageSite: cloudflareOf(deps).packageSite,
+      runner: deps.runner,
+      ...(deps.config.sandboxUid !== undefined ? { sandboxUid: deps.config.sandboxUid } : {}),
+      ...(deps.config.sandboxGid !== undefined ? { sandboxGid: deps.config.sandboxGid } : {}),
+      folderId: job.id,
+      attempt: job.attempts,
+      signal: jobCtx.signal,
+      logger: jobCtx.logger,
+      fields: jobFields(job),
+    },
+    files,
+    vars,
+  );
 }
 
 /**
@@ -166,7 +212,7 @@ export async function packageCommit(
  * binding to a `pv-*` Worker by itself.
  */
 export async function uploadSiteVersion(
-  client: PipelineCloudflareClient,
+  client: Pick<PipelineCloudflareClient, 'uploadAssets' | 'uploadVersion'>,
   signal: AbortSignal,
   script: string,
   site: PackagedSite,

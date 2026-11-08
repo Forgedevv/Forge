@@ -9,6 +9,7 @@ import {
   type WorkerOptions,
 } from './worker.js';
 import { FakeJobsDb } from './worker/fake-db.js';
+import { BuildSlots } from './build-slots.js';
 
 /** Launch accounts stored with the launch transaction `AQAB`. */
 const DETAILS = {
@@ -830,5 +831,103 @@ describe('options', () => {
 
   it('rejects a bad concurrency', () => {
     expect(() => makeWorker(new FakeJobsDb(), okHandler(), { concurrency: 0 })).toThrow();
+  });
+});
+
+describe('build slots shared with the site upkeep', () => {
+  /** A handler whose jobs end when the test says so. */
+  function gatedHandler() {
+    const gates: Array<() => void> = [];
+    const handler = handlerOf(
+      () =>
+        new Promise<JobOutcome>((resolve) => {
+          gates.push(() => resolve({ patch: { preview_url: 'https://preview.example.com/x' } }));
+        }),
+    );
+    /** Ends the oldest running job (waits for its handler to start first). */
+    const finish = async (): Promise<void> => {
+      for (let i = 0; i < 200 && gates.length === 0; i++) await realSleep(2);
+      gates.shift()?.();
+    };
+    return { handler, finish };
+  }
+
+  it('claims a job only with a free slot, and keeps it until the job ends', async () => {
+    const db = new FakeJobsDb();
+    db.addJob({ id: 'j1' });
+    const slots = new BuildSlots(1);
+    const { handler, finish } = gatedHandler();
+    const { worker } = makeWorker(db, handler, { slots });
+    // A sleep packaging holds the only slot: nothing is claimed.
+    const packaging = slots.tryAcquire()!;
+    expect(await worker.tick()).toBe(0);
+    expect(db.get('j1')).toMatchObject({ status: 'paid', locked_by: null });
+    expect(slots.inUse).toBe(1);
+    packaging.release();
+    expect(await worker.tick()).toBe(1);
+    expect(slots.inUse).toBe(1);
+    // The upkeep waits for the job's slot.
+    let upkeepGotIt = false;
+    const next = slots.acquire().then((slot) => {
+      upkeepGotIt = true;
+      return slot;
+    });
+    await realSleep(5);
+    expect(upkeepGotIt).toBe(false);
+    await finish();
+    await worker.idle();
+    (await next).release();
+    expect(upkeepGotIt).toBe(true);
+    expect(slots.inUse).toBe(0);
+  });
+
+  it('never runs more jobs and packagings together than the slots', async () => {
+    const db = new FakeJobsDb();
+    for (const id of ['j1', 'j2', 'j3']) db.addJob({ id });
+    const slots = new BuildSlots(2);
+    const { handler, finish } = gatedHandler();
+    const { worker } = makeWorker(db, handler, { slots, concurrency: 2 });
+    const packaging = await slots.acquire();
+    expect(await worker.tick()).toBe(1);
+    expect(worker.activeJobs + 1).toBe(2);
+    expect(await worker.tick()).toBe(0);
+    packaging.release();
+    expect(await worker.tick()).toBe(1);
+    expect(slots.inUse).toBe(2);
+    await finish();
+    await finish();
+    await worker.idle();
+    expect(slots.inUse).toBe(0);
+  });
+
+  it('gives the slot back when there is nothing to claim or the claim fails', async () => {
+    const db = new FakeJobsDb();
+    const slots = new BuildSlots(1);
+    const { worker } = makeWorker(db, okHandler(), { slots });
+    expect(await worker.tick()).toBe(0);
+    expect(slots.inUse).toBe(0);
+    db.failNext('takePostApprovalJob', 1, 'db down');
+    await expect(worker.tick()).rejects.toThrow('db down');
+    expect(slots.inUse).toBe(0);
+  });
+
+  it('polls at once when the upkeep frees a slot, even with a long poll interval', async () => {
+    const db = new FakeJobsDb();
+    db.addJob({ id: 'j1' });
+    const slots = new BuildSlots(1);
+    const packaging = slots.tryAcquire()!;
+    const { worker } = makeWorker(db, okHandler(), {
+      slots,
+      sleep: realSleep,
+      pollIntervalMs: 60_000,
+    });
+    worker.start();
+    await realSleep(20);
+    expect(db.get('j1').status).toBe('paid');
+    packaging.release();
+    for (let i = 0; i < 100 && db.get('j1').status !== 'preview_ready'; i++) await realSleep(5);
+    await worker.stop();
+    expect(db.get('j1').status).toBe('preview_ready');
+    expect(slots.inUse).toBe(0);
   });
 });

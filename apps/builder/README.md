@@ -26,10 +26,33 @@ the sandbox can neither receive it nor reach `api.cloudflare.com`. With
   again right before), and `site_host` is the host derived from the slug
   (`lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev`, or `<slug>.<CLIENTS_DOMAIN>` with a zone),
   written right after the deployment, with no listing and no wait; the launchpad's previews are
-  then deleted (`src/pipeline/cloudflare-release.ts`).
+  then deleted (`src/pipeline/cloudflare-release.ts`);
+- sleep and wake-up (`src/sleep.ts`, `src/pipeline/cloudflare-mode.ts`): the `mode` commit on
+  the default branch is packaged in a fresh folder and deployed on `lp-<slug>` as a version
+  annotated `forge1:mode-<mode>:<sha>`, with the live site's bindings; `deploys_paused` is read
+  again before the commit, the version and the deployment, the launchpad right before the
+  deployment; `site_host` does not change. Each packaging takes a build slot
+  (`src/build-slots.ts`): the worker takes one per job before claiming it, so jobs and sleep
+  packagings never exceed `BUILDER_CONCURRENCY` together;
+- cut of a disabled launchpad (`src/disable.ts`, decision D24), at startup and every
+  `BUILDER_DISABLED_SWEEP_MINUTES`, also while `deploys_paused` is set: the FORGE maintenance
+  version (static 503 page, no client code, no binding, no asset) is deployed on `lp-<slug>`
+  without any build, native preview URLs are turned off (`workers.dev` and a custom domain stay:
+  they serve the maintenance page), every `pv-<slug>-*` is deleted, then `mode: disabled` is
+  committed when deploys are not paused. A site counts as cut only when `lp-<slug>` serves
+  exactly one version annotated `forge-cut` / `forge1:cut:<its launchpad id>`, native preview
+  URLs are off and no preview is left;
+- re-enable, by the team, after setting `launchpads.status` back to `live`:
+  `pnpm --filter @forge/builder exec tsx src/index.ts --reenable <slug>` commits `mode: live`,
+  packages and deploys it like a wake-up (refused while `deploys_paused` is set), then exits. It
+  runs next to the builder process, outside its build slots;
+- sweep of orphan previews (`src/cloudflare/sweep.ts`), every hour: a `pv-*` Worker is kept while
+  the job its version names is in flight, or failed at the on-chain or deploy stage less than 14
+  days ago; a preview that serves no job's version (a stub left by a crash) is kept 3 hours after
+  its creation; everything else is deleted.
 
-The sleep cycle and the cut of disabled sites still run on Vercel only: in Cloudflare mode they
-do not run (CF-10, CF-11), and the mode is refused on mainnet-beta.
+In Cloudflare mode the upkeep tasks run on their own timers (`src/upkeep.ts`): the cut never waits
+behind a sleep cycle.
 
 ## Vercel deployments
 

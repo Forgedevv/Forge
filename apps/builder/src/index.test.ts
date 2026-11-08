@@ -11,7 +11,9 @@ import {
   checkCloudflareAtStartup,
   checkStartupConfig,
   loadBuilderEnv,
+  parseBuilderArgs,
   pipelineGateway,
+  runReenableCommand,
   startBuilder,
   visualReviewSetup,
 } from './index.js';
@@ -233,16 +235,18 @@ describe('Cloudflare hosting settings', () => {
     );
   });
 
-  it('are refused on mainnet-beta until the cut and the sleep cycle run on Cloudflare', () => {
+  it('are accepted on mainnet-beta now that the cut of disabled sites runs on Cloudflare', () => {
     const mainnet = {
       SOLANA_CLUSTER: 'mainnet-beta',
       TELEGRAM_BOT_TOKEN: 'telegram-bot-token',
       TELEGRAM_CHAT_ID: '-100123',
     };
-    expect(() => checkStartupConfig(baseEnv(mainnet))).not.toThrow(/BUILDER_SITE_HOSTING/);
-    expect(errorOf(() => checkStartupConfig(baseEnv({ ...mainnet, ...CF_ENV })))).toMatch(
-      /BUILDER_SITE_HOSTING=cloudflare is refused on mainnet-beta .*CF-10, CF-11/,
+    expect(() => checkStartupConfig(baseEnv(mainnet))).not.toThrow();
+    const { config, cloudflare } = checkStartupConfig(
+      baseEnv({ ...mainnet, ...CF_ENV, SOLANA_CLUSTER: 'mainnet-beta' }),
     );
+    expect(config.SOLANA_CLUSTER).toBe('mainnet-beta');
+    expect(cloudflare?.workersSubdomain).toBe('forgesites');
   });
 
   it('checks the account and logs what it checked, never the token', async () => {
@@ -465,6 +469,8 @@ describe('builder process', () => {
       }
       expect(stub.find('POST', '/rest/v1/rpc/take_build_job').length).toBeGreaterThan(0);
       expect(builder.scheduler).toBeDefined();
+      // Vercel: no build slots (Vercel builds remotely; the jobs alone limit the sandbox).
+      expect(builder.slots).toBeUndefined();
       // Disabled launchpads are swept at startup.
       for (let i = 0; i < 100 && stub.find('GET', '/rest/v1/launchpads').length === 0; i++) {
         await new Promise((r) => setTimeout(r, 10));
@@ -607,7 +613,7 @@ describe('builder process', () => {
     }
   });
 
-  it('in Cloudflare mode, starts without any Vercel setting and without the Vercel upkeep', async () => {
+  it('in Cloudflare mode, starts without any Vercel setting, cuts disabled sites at once, shares build slots', async () => {
     jobsRoot = await mkdtemp(path.join(tmpdir(), 'forge-builder-start-'));
     const stub = stubFetch([
       { method: 'POST', path: '/rest/v1/rpc/fail_stale_jobs', handler: () => json([]) },
@@ -631,6 +637,7 @@ describe('builder process', () => {
         ...CF_ENV,
         VERCEL_TOKEN: undefined,
         VERCEL_TEAM_ID: undefined,
+        BUILDER_CONCURRENCY: '2',
       },
       logger,
       handleSignals: false,
@@ -638,8 +645,11 @@ describe('builder process', () => {
       gatewayPort: 0,
     });
     try {
-      expect(builder.scheduler).toBeUndefined();
-      expect(warnings.join('\n')).toMatch(/not ported yet \(CF-10, CF-11\)/);
+      // The Cloudflare upkeep runs: the cut of disabled sites at once, the preview sweep and the
+      // sleep cycle later; jobs and sleep packagings share the worker's concurrency.
+      expect(builder.scheduler).toBeDefined();
+      expect(builder.slots?.capacity).toBe(2);
+      expect(warnings.join('\n')).not.toMatch(/not ported/);
       for (
         let i = 0;
         i < 100 && stub.find('POST', '/rest/v1/rpc/take_build_job').length === 0;
@@ -656,10 +666,66 @@ describe('builder process', () => {
           !c.path.startsWith('/client/v4/'),
       );
       expect(others.map((c) => c.path)).toEqual([]);
-      expect(stub.find('GET', '/rest/v1/launchpads')).toEqual([]);
+      // Disabled launchpads are swept at startup (none here: nothing to cut).
+      for (let i = 0; i < 100 && stub.find('GET', '/rest/v1/launchpads').length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(stub.find('GET', '/rest/v1/launchpads')[0]?.query.get('status')).toBe('eq.disabled');
     } finally {
       await builder.stop();
     }
+  });
+
+  describe('--reenable <slug>', () => {
+    it('reads the command line', () => {
+      expect(parseBuilderArgs([])).toEqual({ kind: 'start' });
+      expect(parseBuilderArgs(['--reenable', 'moonpad'])).toEqual({
+        kind: 'reenable',
+        slug: 'moonpad',
+      });
+      for (const argv of [
+        ['--reenable'],
+        ['--reenable', 'Moon Pad'],
+        ['--reenable', 'moonpad', 'extra'],
+        ['--reenable', 'a'],
+        ['--start'],
+      ]) {
+        expect(parseBuilderArgs(argv).kind).toBe('invalid');
+      }
+    });
+
+    it('is refused with Vercel hosting, before any call', async () => {
+      const stub = stubFetch([]);
+      vi.stubGlobal('fetch', stub.fetch);
+      await expect(
+        runReenableCommand('moonpad', { env: baseEnv(), logger: silentLogger() }),
+      ).rejects.toThrow(/--reenable is for Cloudflare hosting/);
+      expect(stub.calls).toEqual([]);
+    });
+
+    it('checks the account first, never removes sandbox leftovers, and needs a known slug', async () => {
+      jobsRoot = await mkdtemp(path.join(tmpdir(), 'forge-builder-reenable-'));
+      const wrong = stubFetch(cloudflareRoutes('alibenyezza1994'));
+      vi.stubGlobal('fetch', wrong.fetch);
+      const docker = fakeDocker();
+      const env = { ...sandboxEnv(jobsRoot), ...CF_ENV, VERCEL_TOKEN: undefined };
+      await expect(
+        runReenableCommand('moonpad', { env, logger: silentLogger(), spawn: docker.spawn }),
+      ).rejects.toThrow(/CF_WORKERS_SUBDOMAIN does not match/);
+      expect(wrong.calls.some((c) => c.path.startsWith('/rest/'))).toBe(false);
+
+      const stub = stubFetch([
+        ...cloudflareRoutes(),
+        { method: 'GET', path: '/rest/v1/launchpads', handler: () => json([]) },
+      ]);
+      vi.stubGlobal('fetch', stub.fetch);
+      await expect(
+        runReenableCommand('ghostpad', { env, logger: silentLogger(), spawn: docker.spawn }),
+      ).rejects.toThrow(/no launchpad has this slug/);
+      expect(stub.find('GET', '/rest/v1/launchpads')[0]?.query.get('slug')).toBe('eq.ghostpad');
+      // The running builder's containers are not leftovers: nothing was looked up or removed.
+      expect(docker.calls).toEqual([]);
+    });
   });
 
   it('refuses to start without the sandbox gateway upstream', async () => {

@@ -3,6 +3,11 @@ import { OPS, type SiteMode } from '@forge/shared';
 import type { Alerter } from './alerts.js';
 import { repoNameForSlug, type GithubClient } from './github.js';
 import {
+  deployModeBuild,
+  productionVersionOf,
+  type SiteCloudflare,
+} from './pipeline/cloudflare-mode.js';
+import {
   guard,
   poolConfigKeys,
   recordVercelProject,
@@ -41,6 +46,21 @@ import { sanitizeError } from './worker/messages.js';
  *
  * Every step is idempotent: a re-run after a crash finds the mode already set, gets the existing
  * deployment of the commit back from Vercel, and does not promote twice.
+ *
+ * With Cloudflare hosting (`SleepDeps.cloudflare`, SPEC-CLOUDFLARE section 3.1) the mode commit is
+ * the same; the commit is then packaged in the sandbox (one build slot, shared with the job worker)
+ * and deployed on `lp-<slug>` as a version annotated `forge1:mode-<mode>:<sha>`, with the same
+ * bindings as the live site (pipeline/cloudflare-mode.ts). `deploys_paused` is read again before
+ * the commit, before the version and before the deployment; the launchpad is read again right
+ * before the deployment. A re-run after a crash past the deployment finds the site already serving
+ * that commit in that mode and builds nothing. `site_host` does not change.
+ *
+ * A mode build replaces what lp-<slug> serves, so the annotation of the job that released the site
+ * is gone from it afterwards. That never hides a release a job could still run again: a launchpad
+ * with a job in flight, or one that failed at the on-chain or deploy stage (manual handling, D18),
+ * is skipped by the cycle (`SleepStore.hasJobActivity`). A deploy step run again by the team after
+ * a mode build goes through the full release (the merge is found done, the mode commits on top are
+ * allowed) and converges.
  */
 
 export type SleepTarget = Extract<SiteMode, 'sleeping' | 'live'>;
@@ -48,7 +68,8 @@ export type SleepTarget = Extract<SiteMode, 'sleeping' | 'live'>;
 export interface SleepDeps {
   store: SleepStore;
   github: Pick<GithubClient, 'getRepo' | 'getBranchHead' | 'readFile' | 'commitFiles'>;
-  vercel: Pick<
+  /** Vercel hosting (the default until CF-15). */
+  vercel?: Pick<
     VercelClient,
     | 'ensureProject'
     | 'setEnv'
@@ -57,6 +78,8 @@ export interface SleepDeps {
     | 'waitForDeployment'
     | 'promoteToProduction'
   >;
+  /** Cloudflare hosting (`BUILDER_SITE_HOSTING=cloudflare`): used instead of `vercel`. */
+  cloudflare?: SiteCloudflare;
   /** Public variables of client projects (as for the pipeline). */
   projectEnv: Readonly<Record<string, string>>;
   /** Signs the per-launchpad relay token of each project (relay-token.ts). */
@@ -72,6 +95,20 @@ export interface SleepDeps {
   batchSize?: number;
   deploymentTimeoutMs?: number;
   promotionTimeoutMs?: number;
+  /**
+   * Cloudflare with build slots: pause between two mode changes of a cycle, so a job waiting for
+   * the slot a packaging just freed gets it first (the worker polls as soon as a slot is free).
+   * Default 5 s.
+   */
+  slotYieldMs?: number;
+}
+
+export interface ModeChangeOptions {
+  /**
+   * The team's re-enable of a site cut by FORGE (disable.ts `reenableLaunchpad`, Cloudflare only):
+   * a default branch in `mode: disabled` is brought back to `live`.
+   */
+  reenable?: boolean;
 }
 
 export interface ModeChange {
@@ -116,15 +153,24 @@ export async function assertNotPaused(deps: Pick<SleepDeps, 'isPaused'>): Promis
 
 /**
  * Puts one launchpad in `sleeping` or back to `live`: mode commit (when needed), production
- * deployment of that commit, promotion, status. Throws on any problem. `deploys_paused` is
- * re-read before the commit, the deployment and the promotion (`DeploysPausedError`).
+ * deployment of that commit (Vercel: deployment and promotion; Cloudflare: packaging, version and
+ * deployment), status. Throws on any problem. `deploys_paused` is re-read before the commit and
+ * before each production change (`DeploysPausedError`).
  */
 export async function setLaunchpadMode(
   deps: SleepDeps,
   launchpadId: string,
   target: SleepTarget,
   signal: AbortSignal = new AbortController().signal,
+  opts: ModeChangeOptions = {},
 ): Promise<ModeChange> {
+  if (deps.vercel === undefined && deps.cloudflare === undefined) {
+    throw new PipelineError('no site hosting is configured');
+  }
+  const reenable = opts.reenable === true && target === 'live';
+  if (opts.reenable === true && (!reenable || deps.cloudflare === undefined)) {
+    throw new PipelineError('a re-enable brings a site back to live on Cloudflare only');
+  }
   const lp = await deps.store.getLaunchpad(launchpadId);
   if (!lp) throw new PipelineError('launchpad not found');
   if (lp.status === 'disabled') throw new PipelineError('launchpad is disabled by FORGE');
@@ -142,8 +188,13 @@ export async function setLaunchpadMode(
     throw new PipelineError('forge.config.json is missing from the default branch');
   const raw = parseSiteConfig(text);
   const config = typedSiteConfig(raw);
-  if (config.mode === 'disabled') throw new PipelineError('the site is disabled by FORGE');
+  // Only the team's re-enable brings back a site cut by FORGE.
+  if (config.mode === 'disabled' && !reenable) {
+    throw new PipelineError('the site is disabled by FORGE');
+  }
   if (config.slug !== lp.slug) throw new PipelineError('forge.config.json slug does not match');
+  // Cloudflare: refused before any commit when the site was never released there.
+  if (deps.cloudflare !== undefined) await productionVersionOf(deps.cloudflare.client, lp.slug);
 
   let committed = false;
   if (config.mode !== target) {
@@ -152,16 +203,98 @@ export async function setLaunchpadMode(
     const commit = await deps.github.commitFiles({
       repo: repo.name,
       branch: repo.defaultBranch,
-      message: target === 'sleeping' ? 'Put the site to sleep' : 'Wake the site up',
+      message: reenable
+        ? 'Re-enable the site (FORGE team)'
+        : target === 'sleeping'
+          ? 'Put the site to sleep'
+          : 'Wake the site up',
       files: [{ path: SITE_CONFIG_PATH, content: serializeSiteConfig(withMode(raw, target)) }],
       expectedHeadSha: sha,
     });
     sha = commit.commitSha;
     committed = commit.committed;
   }
+  const vars = clientProjectVars(deps.projectEnv, {
+    slug: lp.slug,
+    poolKeys: poolConfigKeys(config.onchain),
+    relayTokenSecret: deps.rpcRelayTokenSecret,
+  });
 
+  // Read the row and the switch again right before production changes: the team may have
+  // disabled the launchpad or paused deploys while the site was building.
+  const beforeProduction = async (): Promise<void> => {
+    const current = await deps.store.getLaunchpad(lp.id);
+    if (!current) throw new PipelineError('launchpad not found');
+    if (current.status === 'disabled') throw new PipelineError('launchpad is disabled by FORGE');
+    if (current.status !== status) {
+      throw new PipelineError(
+        `the launchpad status changed during the mode change (${current.status})`,
+      );
+    }
+    await assertNotPaused(deps);
+  };
+
+  let deploymentId: string;
+  if (deps.cloudflare !== undefined) {
+    const built = await deployModeBuild(deps.cloudflare, {
+      launchpadId: lp.id,
+      slug: lp.slug,
+      repo: repo.name,
+      sha,
+      mode: target,
+      vars,
+      assertAllowed: () => assertNotPaused(deps),
+      beforeDeploy: beforeProduction,
+      signal,
+      logger: deps.logger,
+    });
+    deploymentId = built.deploymentId;
+  } else {
+    deploymentId = await deployModeOnVercel(deps, {
+      lp,
+      repo,
+      sha,
+      vars,
+      target,
+      beforeProduction,
+      signal,
+    });
+  }
+
+  if (status !== target) {
+    guard(signal);
+    // Conditional on the status read above: never overwrites a FORGE cut made meanwhile.
+    await deps.store.updateLaunchpad(lp.id, { status: target }, { expectStatus: [status] });
+  }
+  deps.logger.info(
+    { launchpadId: lp.id, slug: lp.slug, mode: target, deployment: deploymentId, sha },
+    reenable
+      ? 'launchpad re-enabled'
+      : target === 'sleeping'
+        ? 'launchpad put to sleep'
+        : 'launchpad woken up',
+  );
+  return { launchpadId: lp.id, slug: lp.slug, mode: target, committed, deploymentId };
+}
+
+/** Vercel: production deployment of the mode commit, then its promotion. Returns its id. */
+async function deployModeOnVercel(
+  deps: SleepDeps,
+  input: {
+    lp: LaunchpadRecord;
+    repo: { name: string; defaultBranch: string };
+    sha: string;
+    vars: Record<string, string>;
+    target: SleepTarget;
+    beforeProduction: () => Promise<void>;
+    signal: AbortSignal;
+  },
+): Promise<string> {
+  const { lp, repo, sha, signal } = input;
+  const vercel = deps.vercel;
+  if (vercel === undefined) throw new PipelineError('Vercel hosting is not configured');
   guard(signal);
-  const { project } = await deps.vercel.ensureProject({ slug: lp.slug });
+  const { project } = await vercel.ensureProject({ slug: lp.slug });
   if (!project.gitDeploymentsDisabled) {
     throw new PipelineError('git-triggered deployments are not disabled on the Vercel project');
   }
@@ -170,18 +303,13 @@ export async function setLaunchpadMode(
     guard(signal);
     await recordVercelProject(deps.store, lp, project.id);
   }
-  const vars = clientProjectVars(deps.projectEnv, {
-    slug: lp.slug,
-    poolKeys: poolConfigKeys(config.onchain),
-    relayTokenSecret: deps.rpcRelayTokenSecret,
-  });
   guard(signal);
-  await deps.vercel.setEnv(project.id, vars);
+  await vercel.setEnv(project.id, input.vars);
   guard(signal);
-  await deps.vercel.pruneEnv(project.id);
+  await vercel.pruneEnv(project.id);
   await assertNotPaused(deps);
   guard(signal);
-  const deployment = await deps.vercel.createDeployment({
+  const deployment = await vercel.createDeployment({
     project: { id: project.id, name: project.name },
     repo: repo.name,
     ref: repo.defaultBranch,
@@ -190,7 +318,7 @@ export async function setLaunchpadMode(
   });
   let ready: VercelDeployment;
   try {
-    ready = await deps.vercel.waitForDeployment(deployment.id, {
+    ready = await vercel.waitForDeployment(deployment.id, {
       timeoutMs: deps.deploymentTimeoutMs ?? 15 * 60_000,
     });
   } catch (err) {
@@ -201,38 +329,19 @@ export async function setLaunchpadMode(
           'high',
           `production_not_staged:${lp.slug}`,
           'A production deployment went live before its checks and its promotion (Vercel did not stage it)',
-          { launchpad: lp.slug, mode: target, deployment: deployment.id, sha },
+          { launchpad: lp.slug, mode: input.target, deployment: deployment.id, sha },
         )
         .catch(() => undefined);
     }
     throw err;
   }
-  // Read the row and the switch again right before production changes: the team may have
-  // disabled the launchpad or paused deploys while the deployment was building. The deployment is
-  // staged (vercel.ts): production only changes with the promotion below.
-  const current = await deps.store.getLaunchpad(lp.id);
-  if (!current) throw new PipelineError('launchpad not found');
-  if (current.status === 'disabled') throw new PipelineError('launchpad is disabled by FORGE');
-  if (current.status !== status) {
-    throw new PipelineError(
-      `the launchpad status changed during the mode change (${current.status})`,
-    );
-  }
-  await assertNotPaused(deps);
+  // The deployment is staged (vercel.ts): production only changes with the promotion below.
+  await input.beforeProduction();
   guard(signal);
-  await deps.vercel.promoteToProduction(project.id, ready.id, {
+  await vercel.promoteToProduction(project.id, ready.id, {
     timeoutMs: deps.promotionTimeoutMs ?? 5 * 60_000,
   });
-  if (status !== target) {
-    guard(signal);
-    // Conditional on the status read above: never overwrites a FORGE cut made meanwhile.
-    await deps.store.updateLaunchpad(lp.id, { status: target }, { expectStatus: [status] });
-  }
-  deps.logger.info(
-    { launchpadId: lp.id, slug: lp.slug, mode: target, deployment: ready.id, sha },
-    target === 'sleeping' ? 'launchpad put to sleep' : 'launchpad woken up',
-  );
-  return { launchpadId: lp.id, slug: lp.slug, mode: target, committed, deploymentId: ready.id };
+  return ready.id;
 }
 
 /** Puts a launchpad to sleep. */
@@ -286,9 +395,13 @@ export async function runSleepCycle(
   const cutoff = new Date(now - days * DAY_MS).toISOString();
   const nowIso = new Date(now).toISOString();
   const batch = Math.max(1, Math.trunc(deps.batchSize ?? 50));
+  let yieldBeforeNext = false;
 
   /** False when the cycle must stop (deploys paused). */
   const apply = async (lp: LaunchpadRecord, target: SleepTarget): Promise<boolean> => {
+    if (yieldBeforeNext) await pauseFor(deps.slotYieldMs ?? 5_000, signal);
+    // Cloudflare with shared build slots: let a waiting job take the slot first next time.
+    yieldBeforeNext = deps.cloudflare?.slots !== undefined;
     try {
       await assertNotPaused(deps);
       await setLaunchpadMode(deps, lp.id, target, signal);
@@ -366,6 +479,23 @@ export async function runSleepCycle(
     'sleep cycle done',
   );
   return result;
+}
+
+/** Waits `ms`, or throws `StepAbortedError` as soon as `signal` aborts. */
+async function pauseFor(ms: number, signal: AbortSignal): Promise<void> {
+  guard(signal);
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new StepAbortedError(signal.reason));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export interface SleepScheduler {
