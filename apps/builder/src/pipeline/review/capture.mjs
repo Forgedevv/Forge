@@ -6,6 +6,12 @@
  * WebSocket). It runs in the review image (apps/builder/docker/review.Dockerfile) on the site built
  * by the first agent pass, and on a laptop through the site test tool (scripts/site-test).
  *
+ * The site is served on loopback by `next start` (`--site`, the Vercel build) or, for a site
+ * hosted on Cloudflare Workers (design B, `--static`), by a small static server over the export
+ * `out/` that routes like the FORGE site Worker and Workers static assets: `/about` is
+ * `about.html`, `/token/<id>` the coin page shell `token/[tokenId].html`, anything else unknown
+ * the exported `404.html` with status 404.
+ *
  * For each page and viewport it opens a fresh tab of a headless Chromium driven through the
  * DevTools protocol, with real device emulation (`Emulation.setDeviceMetricsOverride`, `mobile`
  * for the phone, scale factor 1: never a window size), waits for the network to go idle, measures
@@ -22,11 +28,22 @@
  *
  * Usage:
  *   node capture.mjs --out <dir> --site <dir> [--port 3000] [--browser <path>] [--no-browser-sandbox]
+ *   node capture.mjs --out <dir> --static <dir/out> [--port 3000] [--browser <path>]
  *   node capture.mjs --out <dir> --url http://127.0.0.1:3100 [--browser <path>]
  *   Options: --deadline-ms <ms> (default 240000), --pages home,about, --viewports mobile
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -187,7 +204,7 @@ export function browserArgs({ userDataDir, noSandbox }) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ out?: string, site?: string, url?: string, port: number, browser?: string, noSandbox: boolean, deadlineMs: number, pages: string[], viewports: string[] }} */
+  /** @type {{ out?: string, site?: string, static?: string, url?: string, port: number, browser?: string, noSandbox: boolean, deadlineMs: number, pages: string[], viewports: string[] }} */
   const options = {
     port: 3000,
     noSandbox: false,
@@ -212,6 +229,7 @@ export function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--out') options.out = value(i++, arg);
     else if (arg === '--site') options.site = value(i++, arg);
+    else if (arg === '--static') options.static = value(i++, arg);
     else if (arg === '--url') options.url = value(i++, arg);
     else if (arg === '--browser') options.browser = value(i++, arg);
     else if (arg === '--no-browser-sandbox') options.noSandbox = true;
@@ -232,8 +250,8 @@ export function parseArgs(argv) {
     else throw new Error(`unknown argument ${arg}`);
   }
   if (!options.out) throw new Error('--out <dir> is required');
-  if (Boolean(options.site) === Boolean(options.url)) {
-    throw new Error('give exactly one of --site <dir> and --url <origin>');
+  if ([options.site, options.static, options.url].filter(Boolean).length !== 1) {
+    throw new Error('give exactly one of --site <dir>, --static <dir> and --url <origin>');
   }
   if (!Number.isInteger(options.port) || options.port < 1024 || options.port > 65535) {
     throw new Error('--port must be between 1024 and 65535');
@@ -508,6 +526,149 @@ async function startSite(siteDir, port) {
   throw new Error(`the site did not start: ${`${out()}\n${err()}`.trim().slice(-800)}`);
 }
 
+/** Content types of the static server, by extension (anything else is binary). */
+const STATIC_TYPES = {
+  html: 'text/html; charset=utf-8',
+  js: 'text/javascript; charset=utf-8',
+  mjs: 'text/javascript; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+  json: 'application/json',
+  map: 'application/json',
+  txt: 'text/plain; charset=utf-8',
+  xml: 'application/xml',
+  webmanifest: 'application/manifest+json',
+  svg: 'image/svg+xml',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  ico: 'image/x-icon',
+  woff: 'font/woff',
+  woff2: 'font/woff2',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  wasm: 'application/wasm',
+};
+
+/** @param {string} file */
+export function staticContentType(file) {
+  const base = file.slice(file.lastIndexOf('/') + 1);
+  const dot = base.lastIndexOf('.');
+  const ext = dot <= 0 ? '' : base.slice(dot + 1).toLowerCase();
+  return STATIC_TYPES[ext] ?? 'application/octet-stream';
+}
+
+/** The exported shell of the coin page (the FORGE site Worker answers it for `/token/<id>`). */
+export const TOKEN_SHELL_FILE = 'token/[tokenId].html';
+export const NOT_FOUND_FILE = '404.html';
+
+/**
+ * The file of a static export answering `pathname`, as the FORGE site Worker and Workers static
+ * assets route it, or null (no file: a plain 404). `isFile(rel)` tells whether a regular file
+ * exists at a path relative to the export. Hidden names, `.` and `..` never resolve.
+ * @param {string} pathname
+ * @param {(rel: string) => boolean} isFile
+ * @returns {{ file: string, status: number } | null}
+ */
+export function staticFileFor(pathname, isFile) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    decoded = null;
+  }
+  const notFound = () => (isFile(NOT_FOUND_FILE) ? { file: NOT_FOUND_FILE, status: 404 } : null);
+  if (
+    decoded === null ||
+    !decoded.startsWith('/') ||
+    decoded.includes('\\') ||
+    decoded.includes('\u0000')
+  ) {
+    return notFound();
+  }
+  const trailing = decoded.length > 1 && decoded.endsWith('/');
+  const parts = decoded.slice(1, trailing ? -1 : undefined).split('/');
+  const rel = parts.join('/');
+  if (rel !== '' && parts.some((p) => p === '' || p === '.' || p === '..' || p.startsWith('.'))) {
+    return notFound();
+  }
+  const candidates =
+    rel === ''
+      ? ['index.html']
+      : trailing
+        ? [`${rel}/index.html`, `${rel}.html`]
+        : [rel, `${rel}.html`, `${rel}/index.html`];
+  for (const candidate of candidates) {
+    if (isFile(candidate)) return { file: candidate, status: 200 };
+  }
+  // Not an asset: what the FORGE site Worker answers.
+  if (parts.length === 2 && parts[0] === 'token' && isFile(TOKEN_SHELL_FILE)) {
+    return { file: TOKEN_SHELL_FILE, status: 200 };
+  }
+  return notFound();
+}
+
+/**
+ * Serves the static export `exportDir` on loopback (GET and HEAD only), never through a link and
+ * never outside the folder.
+ * @param {string} exportDir
+ * @param {number} port
+ */
+export async function startStaticSite(exportDir, port) {
+  const root = realpathSync(exportDir);
+  const isFile = (rel) => {
+    try {
+      const full = path.join(root, ...rel.split('/'));
+      if (!lstatSync(full).isFile()) return false;
+      return realpathSync(full).startsWith(`${root}${path.sep}`);
+    } catch {
+      return false;
+    }
+  };
+  if (!isFile('index.html')) throw new Error('the static export has no index.html');
+  const server = createServer((req, res) => {
+    const method = req.method ?? 'GET';
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(405, { allow: 'GET, HEAD' });
+      res.end();
+      return;
+    }
+    let pathname = '/';
+    try {
+      pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    } catch {
+      /* default */
+    }
+    const found = staticFileFor(pathname, isFile);
+    if (!found) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end(method === 'HEAD' ? undefined : 'Not found.');
+      return;
+    }
+    const body = readFileSync(path.join(root, ...found.file.split('/')));
+    res.writeHead(found.status, {
+      'content-type': staticContentType(found.file),
+      'content-length': String(body.length),
+      'cache-control': 'no-store',
+    });
+    res.end(method === 'HEAD' ? undefined : body);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => resolve(undefined));
+  });
+  const stop = () =>
+    new Promise((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve(undefined));
+    });
+  const address = server.address();
+  const actualPort = address !== null && typeof address === 'object' ? address.port : port;
+  return { origin: `http://127.0.0.1:${actualPort}`, stop };
+}
+
 /** Text of a console call, short. */
 function consoleText(args) {
   return (Array.isArray(args) ? args : [])
@@ -697,8 +858,10 @@ export async function capture(options) {
   const shots = [];
   try {
     let origin = options.url;
-    if (options.site) {
-      const site = await startSite(path.resolve(options.site), options.port);
+    if (options.site || options.static) {
+      const site = options.static
+        ? await startStaticSite(path.resolve(options.static), options.port)
+        : await startSite(path.resolve(options.site), options.port);
       cleanups.push(site.stop);
       activeCleanups.add(site.stop);
       origin = site.origin;

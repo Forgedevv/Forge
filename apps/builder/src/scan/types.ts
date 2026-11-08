@@ -53,6 +53,7 @@ export type RuleId =
   | 'node-modules'
   | 'patch-package'
   | 'hosting-config'
+  | 'dynamic-route'
   // Manifests and config
   | 'forge-config-locked-field'
   | 'forge-config-invalid'

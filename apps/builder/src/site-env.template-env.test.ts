@@ -22,8 +22,6 @@ const TEMPLATE_SRC = fileURLToPath(new URL('../../launchpad-template/src', impor
 
 /** Public names the template reads that the builder deliberately does not set. */
 const OPTIONAL_TEMPLATE_ENV: Readonly<Record<string, string>> = {
-  NEXT_PUBLIC_VERCEL_BRANCH_URL:
-    'Vercel system variable, set by Vercel itself; the template falls back to the page origin',
   NEXT_PUBLIC_FORGE_API_URL:
     'optional override of the FORGE upload API; the template falls back to the RPC relay origin',
 };
@@ -74,6 +72,8 @@ describe('client site variables cover what the template reads', () => {
   it('finds the template source', () => {
     const names = templatePublicEnvNames();
     expect(names.size).toBeGreaterThan(0);
+    // Set by Vercel only: the template no longer reads it (token icons use the page origin).
+    expect(names.get('NEXT_PUBLIC_VERCEL_BRANCH_URL')).toBeUndefined();
     // The two names of the review finding are read by the trade configuration.
     expect(names.get('NEXT_PUBLIC_FORGE_PLATFORM_FEE_WALLET')).toBeDefined();
     expect(names.get('NEXT_PUBLIC_FORGE_METEORA_REFERRAL_ACCOUNT')).toBeDefined();

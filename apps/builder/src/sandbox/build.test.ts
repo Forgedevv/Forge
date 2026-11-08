@@ -132,6 +132,33 @@ describe('buildSite', () => {
     expect(build!.env?.NODE_OPTIONS).toMatch(/^--max-old-space-size=\d+$/);
   });
 
+  it('builds the static export for a Cloudflare site (FORGE_SITE_TARGET, output out/)', async () => {
+    const dir = await project('site-cf', {
+      'package.json': '{}',
+      'pnpm-lock.yaml': 'lockfileVersion: 9.0',
+    });
+    const { runner, runs } = mockRunner(async (_o, i) => {
+      if (i === 1) await mkdir(path.join(dir, '.next'), { recursive: true });
+      return result();
+    });
+    // The Vercel output alone does not count: the export must be there.
+    const missing = await buildSite(runner, dir, { jobId: 'job-1', siteTarget: 'cloudflare' });
+    expect(missing).toMatchObject({ ok: false, failedStep: 'artifacts' });
+    expect(runs[1]).toMatchObject({ network: 'none', command: ['pnpm', 'run', 'build'] });
+    expect(runs[1]!.env).toMatchObject({ FORGE_SITE_TARGET: 'cloudflare' });
+
+    await mkdir(path.join(dir, 'out'), { recursive: true });
+    const ok = await buildSite(runner, dir, { jobId: 'job-1', siteTarget: 'cloudflare' });
+    expect(ok.ok).toBe(true);
+    expect(path.basename(ok.artifactsPath!)).toBe('out');
+    // The default target sets nothing.
+    await buildSite(runner, dir, { jobId: 'job-1' });
+    expect(runs.at(-1)!.env).not.toHaveProperty('FORGE_SITE_TARGET');
+    await expect(
+      buildSite(runner, dir, { jobId: 'job-1', siteTarget: 'netlify' as 'vercel' }),
+    ).rejects.toThrow(/siteTarget/);
+  });
+
   it('installs an npm project from the npm registry only, with no secret', async () => {
     const dir = await project('site-npm', {
       'package.json': '{}',
@@ -276,6 +303,29 @@ describe('step timeouts against the cap on one job', () => {
         buildTimeoutMs: 60 * MIN,
       }),
     ).toThrow(/do not fit in one job/);
+  });
+
+  it('counts the Worker step of the Cloudflare packaging', () => {
+    // 2 x (10 + 15) + 5 + 30 = 85 minutes, within 90.
+    const base = { maxJobMs: 90 * MIN, agentTimeoutMs: 30 * MIN };
+    expect(() =>
+      assertStepTimeoutsFitJob({
+        ...base,
+        installTimeoutMs: 10 * MIN,
+        buildTimeoutMs: 15 * MIN,
+        workerTimeoutMs: 5 * MIN,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertStepTimeoutsFitJob({
+        ...base,
+        installTimeoutMs: 10 * MIN,
+        buildTimeoutMs: 20 * MIN,
+        workerTimeoutMs: 5 * MIN,
+      }),
+    ).toThrow(
+      'the sandbox step timeouts do not fit in one job: 2 x (install 10 + build 20) + Worker bundle 5 + agent 30 = 95 minutes',
+    );
   });
 });
 

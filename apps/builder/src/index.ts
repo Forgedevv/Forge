@@ -9,6 +9,7 @@ import {
   checkCloudflareAccount,
   cloudflareSettingsFromEnv,
   createCloudflareClient,
+  createSiteProbe,
   type CloudflareSettings,
 } from './cloudflare/index.js';
 import { createSupabaseJobsDb } from './db.js';
@@ -32,6 +33,9 @@ import {
   buildSite,
   createSandboxRunner,
   loadSandboxConfig,
+  PACKAGE_DEFAULTS,
+  packageSite,
+  packageTimeoutMs,
 } from './sandbox/index.js';
 import type { SpawnFn } from './sandbox/docker.js';
 import { scanDiff } from './scan/index.js';
@@ -63,6 +67,13 @@ import { createWorkerLogger, runWorker } from './worker/run.js';
  * equal to CF_WORKERS_SUBDOMAIN, zone CF_CLIENTS_ZONE_ID equal to CLIENTS_DOMAIN when set), removal
  * of sandbox containers and job folders left by a crash, then the gateway listens and the worker
  * starts polling.
+ *
+ * Hosting of the client sites (`BUILDER_SITE_HOSTING`): `vercel` (default) is the Vercel pipeline,
+ * unchanged. `cloudflare` publishes previews and releases on Cloudflare Workers (pipeline/
+ * cloudflare-*.ts) and needs no Vercel setting. Until the sleep cycle and the cut of disabled
+ * sites are ported to Cloudflare (CF-10, CF-11), they do not run in that mode, and the mode is
+ * refused on mainnet-beta: the kill switch must cut a Cloudflare site before anything goes live
+ * there.
  */
 
 const intFromEnv = (def: number, min: number, max: number) =>
@@ -106,9 +117,10 @@ const BuilderEnvSchema = z.object({
   /** `<slug>.<CLIENTS_DOMAIN>` for every client site. */
   CLIENTS_DOMAIN: z.string().min(4),
   /**
-   * Hosting of the client sites. `vercel` (default) until the Cloudflare pipeline lands (CF-08 to
-   * CF-11); `cloudflare` already reads the Cloudflare settings and checks the account at
-   * start-up (cloudflare/startup.ts). Removed with the Vercel code (CF-15).
+   * Hosting of the client sites. `vercel` (default): the Vercel pipeline. `cloudflare`: previews
+   * and releases on Cloudflare Workers, the account checked at start-up (cloudflare/startup.ts);
+   * refused on mainnet-beta until the sleep cycle and the cut are ported (CF-10, CF-11). Removed
+   * with the Vercel code (CF-15).
    */
   BUILDER_SITE_HOSTING: z.enum(['vercel', 'cloudflare']).default('vercel'),
   BUILDER_SLEEP_ENABLED: boolFromEnv(true),
@@ -196,6 +208,11 @@ export function checkStartupConfig(env: Record<string, string | undefined>): {
   }
   if (picked.vars.SOLANA_CLUSTER !== config.SOLANA_CLUSTER) {
     throw new Error('SOLANA_CLUSTER of client projects does not match the builder cluster');
+  }
+  if (config.BUILDER_SITE_HOSTING === 'cloudflare' && config.SOLANA_CLUSTER === 'mainnet-beta') {
+    throw new Error(
+      'BUILDER_SITE_HOSTING=cloudflare is refused on mainnet-beta until the cut of disabled sites and the sleep cycle run on Cloudflare (CF-10, CF-11)',
+    );
   }
   const cloudflare =
     config.BUILDER_SITE_HOSTING === 'cloudflare' ? cloudflareSettingsFromEnv(cleaned) : null;
@@ -327,6 +344,8 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
   assertStepTimeoutsFitJob({
     maxJobMs: defaultMaxJobMs(),
     agentTimeoutMs: AGENT_DEFAULTS.timeoutMs,
+    // Cloudflare: the preview is packaged in the sandbox (install, Worker bundle, export).
+    ...(cloudflare !== null ? { workerTimeoutMs: PACKAGE_DEFAULTS.worker.timeoutMs } : {}),
   });
 
   const sandboxConfig = loadSandboxConfig(env);
@@ -355,8 +374,7 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
     'signer cluster checked',
   );
 
-  // Cloudflare hosting: the account must be the configured one before anything runs. The client
-  // sites are still deployed by the Vercel pipeline until CF-08 wires the Cloudflare one.
+  // Cloudflare hosting: the account must be the configured one before anything runs.
   if (cloudflare !== null) await checkCloudflareAtStartup(cloudflare, logger);
 
   const runner = createSandboxRunner(sandboxConfig, {
@@ -372,8 +390,12 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
 
   const githubOptions = githubOptionsFromEnv(env);
   const github = createGithubClient(githubOptions);
-  // Deployments upload the files of a commit, read through the GitHub App (vercel.ts).
-  const vercel = createVercelClient({ ...vercelOptionsFromEnv(env), source: github });
+  // Vercel hosting: deployments upload the files of a commit, read through the GitHub App
+  // (vercel.ts). Cloudflare hosting needs no Vercel setting.
+  const vercel =
+    cloudflare === null
+      ? createVercelClient({ ...vercelOptionsFromEnv(env), source: github })
+      : undefined;
   const store = createSupabaseStore({
     url: config.SUPABASE_URL,
     serviceRoleKey: config.SUPABASE_SERVICE_ROLE_KEY,
@@ -425,9 +447,36 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
   );
   logger.info({ host: address.address, port: address.port }, 'gateway listening');
 
+  const flags = createSupabaseJobsDb({
+    url: config.SUPABASE_URL,
+    serviceRoleKey: config.SUPABASE_SERVICE_ROLE_KEY,
+  });
+  const isPaused = () => flags.getFlag('deploys_paused');
+
   const deps: PipelineDeps = {
     github,
-    vercel,
+    ...(vercel !== undefined ? { vercel } : {}),
+    ...(cloudflare !== null
+      ? {
+          cloudflare: {
+            client: createCloudflareClient({
+              token: cloudflare.token,
+              accountId: cloudflare.accountId,
+              plan: cloudflare.plan,
+              compatibilityDate: cloudflare.compatibilityDate,
+              ...(cloudflare.zoneId !== undefined ? { zoneId: cloudflare.zoneId } : {}),
+              ...(cloudflare.clientsDomain !== undefined
+                ? { clientsDomain: cloudflare.clientsDomain }
+                : {}),
+            }),
+            workersSubdomain: cloudflare.workersSubdomain,
+            customDomains: cloudflare.zoneId !== undefined,
+            packageSite,
+            probe: createSiteProbe(),
+          },
+          isPaused,
+        }
+      : {}),
     repoSource: createGithubRepoSource({ org: githubOptions.org, github }),
     runner,
     buildSite,
@@ -442,6 +491,7 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
     alerter,
     config: {
       cluster: config.SOLANA_CLUSTER,
+      siteHosting: config.BUILDER_SITE_HOSTING,
       clientsDomain: config.CLIENTS_DOMAIN,
       projectEnv,
       rpcRelayTokenSecret: config.RPC_RELAY_TOKEN_SECRET,
@@ -465,7 +515,11 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
       // No registry token: @forge/core installs from the public npm registry (decision D26).
       sandboxUid: sandboxConfig.uid,
       sandboxGid: sandboxConfig.gid,
-      deploymentTimeoutMs: PIPELINE_DEFAULTS.deploymentTimeoutMs,
+      // Cloudflare: one packaging in the sandbox, then the upload (5 minutes).
+      deploymentTimeoutMs:
+        cloudflare !== null
+          ? packageTimeoutMs() + 5 * 60_000
+          : PIPELINE_DEFAULTS.deploymentTimeoutMs,
       promotionTimeoutMs: PIPELINE_DEFAULTS.promotionTimeoutMs,
       ...(review ? { review } : {}),
     },
@@ -479,37 +533,42 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
   });
 
   // Site upkeep: disabled launchpads are cut (always, from startup on), and the sleep cycle runs
-  // when enabled.
-  const flags = createSupabaseJobsDb({
-    url: config.SUPABASE_URL,
-    serviceRoleKey: config.SUPABASE_SERVICE_ROLE_KEY,
-  });
-  const isPaused = () => flags.getFlag('deploys_paused');
+  // when enabled. Both still deploy on Vercel: with Cloudflare hosting they do not run until they
+  // are ported (CF-10, CF-11).
   const verified = new Map<string, string>();
   const rpcRelayTokenSecret = config.RPC_RELAY_TOKEN_SECRET;
-  const scheduler: SleepScheduler | undefined = startSleepScheduler(
-    { store, github, vercel, projectEnv, rpcRelayTokenSecret, logger, alerter, isPaused },
-    {
-      intervalMs: config.BUILDER_SLEEP_INTERVAL_HOURS * 3_600_000,
-      sleepEnabled: config.BUILDER_SLEEP_ENABLED,
-      disableIntervalMs: config.BUILDER_DISABLED_SWEEP_MINUTES * 60_000,
-      enforceDisabled: (signal) =>
-        enforceDisabledLaunchpads(
+  if (vercel === undefined) {
+    logger.warn(
+      {},
+      'Cloudflare hosting: the sleep cycle and the cut of disabled sites are not ported yet (CF-10, CF-11) and do not run',
+    );
+  }
+  const scheduler: SleepScheduler | undefined =
+    vercel === undefined
+      ? undefined
+      : startSleepScheduler(
+          { store, github, vercel, projectEnv, rpcRelayTokenSecret, logger, alerter, isPaused },
           {
-            store,
-            github,
-            vercel,
-            projectEnv,
-            rpcRelayTokenSecret,
-            logger,
-            alerter,
-            isPaused,
-            verified,
+            intervalMs: config.BUILDER_SLEEP_INTERVAL_HOURS * 3_600_000,
+            sleepEnabled: config.BUILDER_SLEEP_ENABLED,
+            disableIntervalMs: config.BUILDER_DISABLED_SWEEP_MINUTES * 60_000,
+            enforceDisabled: (signal) =>
+              enforceDisabledLaunchpads(
+                {
+                  store,
+                  github,
+                  vercel,
+                  projectEnv,
+                  rpcRelayTokenSecret,
+                  logger,
+                  alerter,
+                  isPaused,
+                  verified,
+                },
+                signal,
+              ),
           },
-          signal,
-        ),
-    },
-  );
+        );
 
   let stopping: Promise<void> | undefined;
   const stop = (): Promise<void> => {

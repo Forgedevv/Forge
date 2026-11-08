@@ -6,6 +6,12 @@
  *    repo runs), network limited to the public npm registry, no secret (`@forge/core` and
  *    `@forge/shared` are public npm aliases, decision D26);
  * 2. build: no network at all and no secret. This is where the agent's code runs.
+ *
+ * Site target (`siteTarget`): `vercel` (default) is `next build` into `.next`; `cloudflare`
+ * (design B) is the same command with `FORGE_SITE_TARGET=cloudflare`, the static export into
+ * `out/` (apps/launchpad-template/src/forge/next-config.ts), so a page the export cannot hold
+ * fails here, before anything is committed. This build is a check: what is published is packaged
+ * again in a fresh folder (package.ts).
  */
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -24,12 +30,20 @@ export interface BuildStepLimits {
   homeSizeMb?: number;
 }
 
+/** Host of the client sites the build is for (`BUILDER_SITE_HOSTING`). */
+export type SiteTarget = 'vercel' | 'cloudflare';
+
+/** Build environment variable read by the template's Next.js configuration. */
+export const SITE_TARGET_ENV = 'FORGE_SITE_TARGET';
+
 export interface BuildSiteOptions {
   jobId: string;
   /** Project folder relative to the workdir (default: the workdir itself). */
   projectDir?: string;
-  /** Build output relative to the project folder (default: `.next`). */
+  /** Build output relative to the project folder (default: `.next`, or `out` for Cloudflare). */
   outputDir?: string;
+  /** Default `vercel`. */
+  siteTarget?: SiteTarget;
   install?: BuildStepLimits;
   build?: BuildStepLimits;
   /** Max chars of the combined `logs`. */
@@ -105,6 +119,8 @@ export const BUILD_DEFAULTS = {
     homeSizeMb: 512,
   },
   outputDir: '.next',
+  /** Output of the static export (`siteTarget: 'cloudflare'`). */
+  exportDir: 'out',
   maxLogChars: 256 * 1024,
 } as const;
 
@@ -113,22 +129,28 @@ export const BUILD_DEFAULTS = {
  * (worker.ts `maxJobMs`), and a building step runs the agent, then the install and the build,
  * and may run both again (the visual review's second pass; otherwise the room left covers the
  * preview deployment wait). So 2 x (install + build) + the agent's timeout must stay within the
- * cap. The review's own agent run is not counted: it is bounded at run time by the time left in
- * the job (review/run-review.ts). Checked at builder startup.
+ * cap. On Cloudflare (`workerTimeoutMs` given), the second slot is the packaging of the preview
+ * (install, Worker bundle, static export: package.ts), so the Worker step is added. The review's
+ * own agent run is not counted: it is bounded at run time by the time left in the job
+ * (review/run-review.ts). Checked at builder startup.
  */
 export function assertStepTimeoutsFitJob(input: {
   maxJobMs: number;
   agentTimeoutMs: number;
   installTimeoutMs?: number;
   buildTimeoutMs?: number;
+  /** Cloudflare hosting: the Worker step of the packaging. */
+  workerTimeoutMs?: number;
 }): void {
   const install = input.installTimeoutMs ?? BUILD_DEFAULTS.install.timeoutMs;
   const build = input.buildTimeoutMs ?? BUILD_DEFAULTS.build.timeoutMs;
-  const needed = 2 * (install + build) + input.agentTimeoutMs;
+  const worker = input.workerTimeoutMs ?? 0;
+  const needed = 2 * (install + build) + worker + input.agentTimeoutMs;
   if (needed > input.maxJobMs) {
     const minutes = (ms: number) => Math.ceil(ms / 60_000);
+    const packaging = worker > 0 ? ` + Worker bundle ${minutes(worker)}` : '';
     throw new Error(
-      `the sandbox step timeouts do not fit in one job: 2 x (install ${minutes(install)} + build ${minutes(build)}) + agent ${minutes(input.agentTimeoutMs)} = ${minutes(needed)} minutes, above the ${minutes(input.maxJobMs)}-minute limit of a job; lower FORGE_SANDBOX_INSTALL_TIMEOUT_MINUTES or FORGE_SANDBOX_BUILD_TIMEOUT_MINUTES`,
+      `the sandbox step timeouts do not fit in one job: 2 x (install ${minutes(install)} + build ${minutes(build)})${packaging} + agent ${minutes(input.agentTimeoutMs)} = ${minutes(needed)} minutes, above the ${minutes(input.maxJobMs)}-minute limit of a job; lower FORGE_SANDBOX_INSTALL_TIMEOUT_MINUTES or FORGE_SANDBOX_BUILD_TIMEOUT_MINUTES`,
     );
   }
 }
@@ -171,7 +193,8 @@ export async function detectPackageManager(projectPath: string): Promise<Package
   return null;
 }
 
-function section(title: string, run: SandboxRunResult): string {
+/** One step of the combined logs: its title, status and (redacted) output. */
+export function stepSection(title: string, run: SandboxRunResult): string {
   const status = run.killedReason
     ? `killed (${run.killedReason})`
     : run.oomKilled
@@ -196,7 +219,15 @@ export async function buildSite(
   options: BuildSiteOptions,
 ): Promise<BuildSiteResult> {
   const projectDir = relativeOrThrow(options.projectDir, 'projectDir');
-  const outputDir = relativeOrThrow(options.outputDir ?? BUILD_DEFAULTS.outputDir, 'outputDir');
+  const target: SiteTarget = options.siteTarget ?? 'vercel';
+  if (target !== 'vercel' && target !== 'cloudflare') {
+    throw new SandboxError('unsafe_option', 'siteTarget is invalid');
+  }
+  const outputDir = relativeOrThrow(
+    options.outputDir ??
+      (target === 'cloudflare' ? BUILD_DEFAULTS.exportDir : BUILD_DEFAULTS.outputDir),
+    'outputDir',
+  );
   if (!outputDir) throw new SandboxError('unsafe_option', 'outputDir is required');
   const maxLogChars = options.maxLogChars ?? BUILD_DEFAULTS.maxLogChars;
   const projectPath = projectDir ? path.join(workdir, ...projectDir.split('/')) : workdir;
@@ -251,7 +282,7 @@ export async function buildSite(
   };
   const installRun = await runner.run(install);
   steps.install = installRun;
-  logs.push(section('install', installRun));
+  logs.push(stepSection('install', installRun));
   if (!installRun.ok) {
     return finish({
       ok: false,
@@ -274,10 +305,11 @@ export async function buildSite(
     env: {
       NODE_OPTIONS: `--max-old-space-size=${Math.floor(buildMemory * 0.75)}`,
       NEXT_TELEMETRY_DISABLED: '1',
+      ...(target === 'cloudflare' ? { [SITE_TARGET_ENV]: 'cloudflare' } : {}),
     },
   });
   steps.build = buildRun;
-  logs.push(section('build', buildRun));
+  logs.push(stepSection('build', buildRun));
   if (!buildRun.ok) {
     return finish({
       ok: false,
