@@ -80,6 +80,7 @@ export type RuleId =
   | 'global-access'
   | 'server-secret'
   | 'server-response'
+  | 'cookie-access'
   | 'html-active-content'
   | 'hidden-unicode';
 

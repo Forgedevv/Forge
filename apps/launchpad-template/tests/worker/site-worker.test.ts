@@ -183,6 +183,35 @@ describe('FORGE site Worker: headers and environment', () => {
     expect(response.headers.get('x-robots-tag')).toBeNull();
   });
 
+  it('never sends a Set-Cookie, from an asset or a handler (one registrable domain for all sites)', async () => {
+    const cookie = 'a=1; Domain=forgesites.workers.dev; Path=/';
+    const site = worker({
+      '/api/coins': handlerModule((_req, res) => {
+        res.setHeader('Set-Cookie', [cookie, 'b=2']);
+        res.status(200).json({ ok: true });
+      }).loader,
+    });
+    const env = {
+      ...envWith(),
+      ASSETS: {
+        fetch: vi.fn(
+          async () =>
+            new Response('<h1>home</h1>', {
+              status: 200,
+              headers: { 'content-type': 'text/html', 'set-cookie': cookie, 'set-cookie2': 'c=3' },
+            }),
+        ),
+      },
+    } as SiteWorkerEnv;
+    for (const path of ['/', '/about', '/token/abc', '/api/coins']) {
+      const response = await site.fetch(new Request(`${SITE}${path}`), env);
+      expect(response.status, path).toBe(200);
+      expect(response.headers.get('set-cookie'), path).toBeNull();
+      expect(response.headers.get('set-cookie2'), path).toBeNull();
+      expectSecurityHeaders(response);
+    }
+  });
+
   it('adds noindex on a preview Worker only', async () => {
     const site = worker({});
     const preview = await site.fetch(new Request(`${SITE}/`), envWith({ FORGE_SITE_PREVIEW: '1' }));

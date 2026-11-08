@@ -61,6 +61,8 @@ all of your work, so follow these rules strictly:
   birdeye.so, dexscreener.com).
 - No `eval`, `new Function`, `setTimeout`/`setInterval` with a string, `dangerouslySetInnerHTML`,
   `javascript:` URLs, or access to `window`/`globalThis` properties by computed name.
+- No cookies: never read or write `document.cookie`, never use `cookieStore`. Keep UI state in
+  React state (or `localStorage` when it must survive a reload).
 - No environment variables, secrets or server code in pages or components. Pages are static: no
   `getServerSideProps`, no `getInitialProps`, no `getStaticProps`, no `getStaticPaths`, and never
   a request or response object (`res`).

@@ -35,7 +35,8 @@ import { CLIENT_ADDRESS_HEADER, runApiHandler, type ApiHandler } from './adapter
  *
  * Every response of this Worker carries the security headers of `siteSecurityHeaders(false, env)`
  * (`@forge/shared`, the same values the builder sends for the assets), plus `X-Robots-Tag: noindex`
- * when the `FORGE_SITE_PREVIEW` binding is `1`.
+ * when the `FORGE_SITE_PREVIEW` binding is `1`, and never a `Set-Cookie` (all client sites share
+ * one registrable domain under `workers.dev`: a cookie of one would reach every other).
  *
  * `GET /api/coins` answers are kept in the Cloudflare cache (`caches.default`) for the
  * `s-maxage` the handler sets (lists 15 s, one coin 10 s): Workers responses are not cached by
@@ -120,9 +121,19 @@ export function workerSecurityHeaders(bindings: Readonly<Record<string, string>>
   return headers;
 }
 
-/** A copy of `response` (whose headers may be immutable) with the security headers set. */
+/**
+ * Response headers never sent by the site Worker: every client site shares one registrable domain
+ * (`<sub>.workers.dev`), so a cookie set by one would reach all the others.
+ */
+export const DROPPED_RESPONSE_HEADERS: readonly string[] = ['set-cookie', 'set-cookie2'];
+
+/**
+ * A copy of `response` (whose headers may be immutable) with the security headers set and no
+ * `Set-Cookie` (`DROPPED_RESPONSE_HEADERS`), whatever produced it (an asset, a handler).
+ */
 export function withSecurityHeaders(response: Response, headers: readonly SiteHeader[]): Response {
   const out = new Response(response.body, response);
+  for (const name of DROPPED_RESPONSE_HEADERS) out.headers.delete(name);
   for (const { key, value } of headers) out.headers.set(key, value);
   return out;
 }

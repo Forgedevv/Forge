@@ -169,6 +169,18 @@ const RESPONSE_PROPS = new Set(['statusCode', 'statusMessage']);
 /** Names conventionally given to a response object. */
 const RESPONSE_NAMES = new Set(['res', 'response']);
 
+/**
+ * Cookies: every client site lives under one registrable domain (`<sub>.workers.dev`: only
+ * `workers.dev` is a public suffix), so a cookie one site writes with `Domain=<sub>.workers.dev`
+ * reaches every other site and preview (cookie tossing), and one site reads what another wrote.
+ * FORGE sites use no cookie: `document.cookie` (on any receiver, read or write: the document is
+ * reachable from any node, `getRootNode()`, `ownerDocument`...) and the Cookie Store API are
+ * refused. The site Worker also drops any `Set-Cookie` of its responses; server code is FORGE's
+ * only (pages are static, `next.config`, `_headers`, middleware and API routes are locked).
+ */
+const COOKIE_REASON =
+  'client sites share one registrable domain (workers.dev): cookies are not allowed';
+
 const HTML_SINKS = new Set([
   'innerHTML',
   'outerHTML',
@@ -1459,6 +1471,9 @@ export function analyzeCode(path: string, text: string, config: ResolvedConfig):
             ? prop.name
             : undefined;
         const lower = key.toLowerCase();
+        if (lower === 'cookie' || lower === 'cookiestore') {
+          add('cookie-access', call, `Object.assign sets "${key}": ${COOKIE_REASON}`);
+        }
         const urlProp =
           URL_PROPS.has(key) ||
           ['src', 'action', 'formaction', 'poster', 'data', 'codebase'].includes(lower);
@@ -1579,6 +1594,8 @@ export function analyzeCode(path: string, text: string, config: ResolvedConfig):
     }
     if (CODE_NAMES.has(name)) add('dynamic-code', nameNode, `"${name}" (dynamic code execution)`);
     if (name === '__proto__') add('dynamic-code', nameNode, '"__proto__" access');
+    if (name === 'cookie' || name === 'cookieStore')
+      add('cookie-access', nameNode, `"${name}": ${COOKIE_REASON}`);
     if (NET_FORBIDDEN.has(name)) add('network-api-forbidden', nameNode, `"${name}" is not allowed`);
     if (HTML_SINKS.has(name)) add('dangerous-html', nameNode, `HTML sink "${name}"`);
     if (name === 'write' && isDocumentRef(receiver))
@@ -1782,6 +1799,8 @@ export function analyzeCode(path: string, text: string, config: ResolvedConfig):
       else add('global-access', id, 'window.open used indirectly');
     }
     if (name === 'Reflect' && !isDeclared(name)) add('global-access', id, 'Reflect API');
+    if (name === 'cookieStore' && !isDeclared(name))
+      add('cookie-access', id, `"cookieStore": ${COOKIE_REASON}`);
     const reactName = reactImports.get(name);
     if (
       reactName !== undefined &&
