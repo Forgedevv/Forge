@@ -35,6 +35,8 @@ const READY: Record<string, string> = {
   SOL_USD_PRICE_MAX: '',
   SOL_USD_PRICE_MAX_DEVIATION_PCT: '',
   CLIENTS_DOMAIN: '',
+  CF_WORKERS_SUBDOMAIN: '',
+  FORGE_TRUST_VERCEL_HOSTS: '',
   RPC_RELAY_ANONYMOUS: '',
   RPC_RELAY_TOKEN_SECRET: '',
 };
@@ -48,6 +50,7 @@ const MAINNET: Record<string, string> = {
   NEXT_PUBLIC_SOLANA_CLUSTER: 'mainnet-beta',
   RPC_URL: `https://mainnet.helius-rpc.com/?api-key=${SECRET_MARK}`,
   RPC_RELAY_UPSTREAM_URL: `https://mainnet.helius-rpc.com/?api-key=relay-${SECRET_MARK}`,
+  CF_WORKERS_SUBDOMAIN: 'forgesites',
 };
 
 function stubAll(env: Record<string, string>): void {
@@ -130,6 +133,39 @@ describe('checkServerReadiness', () => {
     });
     stubAll({ ...MAINNET, FORGE_TRUSTED_PROXY: 'vercel' });
     expect(checkServerReadiness()).toMatchObject({ ok: true });
+  });
+
+  it('checks the trusted client-site hosts, each problem named once (CF-03)', () => {
+    stubAll({ ...READY, CF_WORKERS_SUBDOMAIN: 'forge.sites' });
+    expect(checkServerReadiness()).toEqual({
+      ok: false,
+      code: 'config_invalid',
+      problems: ['CF_WORKERS_SUBDOMAIN must be one DNS label (the workers.dev subdomain, no dot)'],
+    });
+    // Vercel is never trusted on mainnet: asking for it makes the instance not ready.
+    stubAll({ ...MAINNET, FORGE_TRUST_VERCEL_HOSTS: 'on' });
+    expect(checkServerReadiness()).toEqual({
+      ok: false,
+      code: 'config_invalid',
+      problems: [
+        'FORGE_TRUST_VERCEL_HOSTS=on is refused on mainnet-beta (vercel.app hosts are never trusted there)',
+      ],
+    });
+    stubAll({ ...MAINNET, FORGE_TRUST_VERCEL_HOSTS: 'off' });
+    expect(checkServerReadiness()).toEqual({ ok: true, cluster: 'mainnet-beta' });
+    // Production that trusts no client-site host at all (no workers.dev subdomain, no clients
+    // domain, and Vercel never on mainnet).
+    stubAll({ ...MAINNET, CF_WORKERS_SUBDOMAIN: '' });
+    expect(checkServerReadiness()).toMatchObject({
+      ok: false,
+      code: 'config_invalid',
+      problems: [expect.stringContaining('CF_WORKERS_SUBDOMAIN or CLIENTS_DOMAIN is required')],
+    });
+    stubAll({ ...MAINNET, CF_WORKERS_SUBDOMAIN: '', CLIENTS_DOMAIN: 'forge-sites.app' });
+    expect(checkServerReadiness()).toMatchObject({ ok: true });
+    // Devnet trusts Vercel by default during the transition: neither is required yet.
+    stubAll(READY);
+    expect(checkServerReadiness()).toEqual({ ok: true, cluster: 'devnet' });
   });
 
   it('reports a browser bundle built for another cluster', () => {

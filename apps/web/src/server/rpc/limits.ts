@@ -8,9 +8,11 @@
  * client can send one), so it never buys a larger per-IP budget:
  * - browser (allowed Origin) and anonymous (no Origin, no token): the SAME per-client-IP bucket
  *   (`ip:<ip>`, IPv6 by /64) + the ceiling of the caller's class;
- * - server (valid X-Forge-Relay-Token): per launchpad slug + the ceiling of the server class
- *   (Vercel egress IPs are shared by every client project, so the client IP is not a meaningful
- *   key there).
+ * - server (valid X-Forge-Relay-Token): per launchpad slug + the ceiling of the server class,
+ *   never per IP. Client sites run on Cloudflare Workers, and every Worker of every Cloudflare
+ *   customer reaches this app with the same `CF-Connecting-IP` (2a06:98c0:3600::103, one /64
+ *   bucket): keyed on its IP, any Worker, an attacker's included, could drain the budget of every
+ *   client site. The token names the launchpad and is the only key of these calls.
  * Class ceilings (enforced, `global:<class>`): the FORGE site (and localhost outside production),
  * client sites (recorded client and sleeping sites, previews), server-token callers, anonymous
  * callers. Each class has its own ceiling, so traffic of one class (e.g. rotating IPs without an
@@ -20,9 +22,9 @@
  * by sending its Origin header, and deny service to its real visitors.
  *
  * `RelayRateLimitStore` is the seam for a shared store (Redis / Upstash with a Lua script doing the
- * same all-or-nothing draw). The in-memory store below is per server instance: on Vercel each
- * instance counts separately, so the effective limits are per instance until a shared store is
- * plugged in.
+ * same all-or-nothing draw). The in-memory store below is per server process: the web runs as one
+ * Node process on its server, so the limits are exact; several processes would each count
+ * separately until a shared store is plugged in.
  */
 
 export interface BucketRule {

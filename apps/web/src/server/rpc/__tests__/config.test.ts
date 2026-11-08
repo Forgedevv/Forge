@@ -81,6 +81,44 @@ describe('readRelayConfig', () => {
     expectConfigError({ ...BASE, NEXT_PUBLIC_APP_URL: 'nope' }, 'NEXT_PUBLIC_APP_URL');
   });
 
+  it('reads which client-site hosts it trusts (CF-03)', () => {
+    // Devnet: Vercel stays trusted by default during the transition.
+    expect(readRelayConfig({ ...BASE, CF_WORKERS_SUBDOMAIN: ' ForgeSites ' }).siteHosts).toEqual({
+      clientsDomain: 'forge-sites.app',
+      workersSubdomain: 'forgesites',
+      trustVercelApp: true,
+    });
+    expect(readRelayConfig({ ...BASE, FORGE_TRUST_VERCEL_HOSTS: 'off' }).siteHosts).toMatchObject({
+      workersSubdomain: null,
+      trustVercelApp: false,
+    });
+    const mainnet = {
+      ...BASE,
+      SOLANA_CLUSTER: 'mainnet-beta',
+      RPC_URL: MAINNET_RPC,
+      RPC_RELAY_UPSTREAM_URL: MAINNET_RELAY,
+    };
+    // Mainnet: never Vercel, by default or on request.
+    expect(readRelayConfig(mainnet).siteHosts.trustVercelApp).toBe(false);
+    expectConfigError({ ...mainnet, FORGE_TRUST_VERCEL_HOSTS: 'on' }, 'FORGE_TRUST_VERCEL_HOSTS');
+    expectConfigError({ ...BASE, FORGE_TRUST_VERCEL_HOSTS: 'yes' }, 'FORGE_TRUST_VERCEL_HOSTS');
+    for (const value of ['a.b', 'forge_sites', '-forge', 'xn--forge', 'x'.repeat(64)]) {
+      expectConfigError({ ...BASE, CF_WORKERS_SUBDOMAIN: value }, 'CF_WORKERS_SUBDOMAIN');
+    }
+    // A clients domain under a platform domain shared by all users is refused.
+    for (const value of ['sites.workers.dev', 'sites.vercel.app', 'xn--sites.app']) {
+      expectConfigError({ ...BASE, CLIENTS_DOMAIN: value }, 'CLIENTS_DOMAIN');
+    }
+    // Production trusting no client-site host at all is a configuration error.
+    expectConfigError(
+      { ...BASE, CLIENTS_DOMAIN: '', FORGE_TRUST_VERCEL_HOSTS: 'off' },
+      'CF_WORKERS_SUBDOMAIN or CLIENTS_DOMAIN is required in production',
+    );
+    expect(
+      readRelayConfig({ ...DEV, CLIENTS_DOMAIN: '', FORGE_TRUST_VERCEL_HOSTS: 'off' }).siteHosts,
+    ).toEqual({ clientsDomain: null, workersSubdomain: null, trustVercelApp: false });
+  });
+
   it('requires RPC_RELAY_UPSTREAM_URL in production and on mainnet, never falling back to RPC_URL', () => {
     for (const env of [
       { ...BASE, RPC_RELAY_UPSTREAM_URL: '' },

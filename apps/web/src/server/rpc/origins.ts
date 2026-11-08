@@ -8,17 +8,24 @@
  *   is an active launchpad (status draft or live), or a sleeping one (kind `sleeping`): a sleeping
  *   site serves a static page whose one action is the creator fee claim (decision D29), so the
  *   relay serves it the claim's methods only (handler.ts, SLEEPING_SITE_METHODS). Disabled sites
- *   are cut off;
+ *   are cut off. `<CLIENTS_DOMAIN>` is a zone of the FORGE Cloudflare account, whose names only
+ *   the builder creates (Workers custom domains, no wildcard record);
  * - client sites at their recorded host: exactly `https://<site_host>` (default port), where
- *   `launchpads.site_host` is the production host the builder read from the Vercel API for the
- *   launchpad's own project (migration 0011): the verified subdomain, else a `*.vercel.app` alias of
- *   that project. Same status rules as the slug: draft and live sites get every method, sleeping
- *   ones the claim's methods only, disabled ones nothing; a host only ever speaks for its own
- *   launchpad. A cleared host stops being trusted within 2 TTLs, even when the database cannot be
- *   read (CachedDirectoryOptions.siteOriginsMaxStaleMs);
+ *   `launchpads.site_host` is the production host the builder recorded when the site went live
+ *   (migrations 0011 and 0018), when it is a host that launchpad may have (trustedSiteHost,
+ *   site-hosts.ts): `lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev` (derived from the slug itself:
+ *   a wrong row cannot point at another site), `<slug>.<CLIENTS_DOMAIN>`, or, while
+ *   FORGE_TRUST_VERCEL_HOSTS is on (devnet transition), the `*.vercel.app` alias recorded before
+ *   the move to Cloudflare. Same status rules as the slug: draft and live sites get every method,
+ *   sleeping ones the claim's methods only, disabled ones nothing; a host only ever speaks for its
+ *   own launchpad. A cleared host stops being trusted within 2 TTLs, even when the database cannot
+ *   be read (CachedDirectoryOptions.siteOriginsMaxStaleMs);
  * - client previews: the exact origin of `jobs.preview_url` for jobs waiting for the client's
- *   approval (`preview_ready`). Vercel URLs are never matched by pattern: anyone can create a
- *   `*.vercel.app` project with a look-alike name.
+ *   approval (`preview_ready`), when its host is a preview of that launchpad:
+ *   `pv-<slug>-<12 x [a-z2-7]>.<CF_WORKERS_SUBDOMAIN>.workers.dev` (or a Vercel preview while
+ *   FORGE_TRUST_VERCEL_HOSTS is on). Previews are never matched by pattern alone: the URL must be
+ *   the one the builder recorded for a job awaiting approval, and the job leaving `preview_ready`
+ *   revokes it.
  *
  * Everything else, including `Origin: null`, is refused. Origins are compared after exact
  * canonicalisation (`new URL(origin).origin === origin`).
@@ -74,8 +81,8 @@ export interface CachedDirectoryOptions {
   maxStaleMs?: number;
   /**
    * Shorter limit for the recorded site hosts (`siteOrigins`): a host cleared in the database
-   * (a deleted Vercel project, whose `*.vercel.app` name anyone may then claim) must stop being
-   * trusted quickly. Past this age a snapshot is refreshed before it is served, and when that
+   * (a deleted Vercel project, whose `*.vercel.app` name anyone may then claim, or a deleted
+   * Worker) must stop being trusted quickly. Past this age a snapshot is refreshed before it is served, and when that
    * fails it is served without its site hosts (slugs and previews kept up to `maxStaleMs`).
    * Default: twice the TTL, at most `maxStaleMs`.
    */

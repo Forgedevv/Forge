@@ -7,6 +7,7 @@ import { consoleLogger, errorName, type RoutesLogger } from './jobs/log';
 import { readPaymentsConfig } from './payments/config';
 import { PaymentConfigError } from './payments/errors';
 import { RelayConfigError, readRelayConfig } from './rpc/config';
+import { readSiteHostTrust, SiteHostConfigError } from './site-hosts';
 
 /*
  * Readiness of a server instance: read once at startup (instrumentation.ts) and by
@@ -17,6 +18,10 @@ import { RelayConfigError, readRelayConfig } from './rpc/config';
  *     (readRelayConfig), sign-in (SESSION_SECRET, SUPABASE_JWT_SECRET, NEXT_PUBLIC_APP_URL), the
  *     design chat (ANTHROPIC_API_KEY), the public flags route (SUPABASE_ANON_KEY) and the beta
  *     policy (a closed beta lets nobody in);
+ *   - the trusted client-site hosts (site-hosts.ts, also read by the relay, the uploads and the
+ *     dashboard): CLIENTS_DOMAIN and CF_WORKERS_SUBDOMAIN valid, FORGE_TRUST_VERCEL_HOSTS never
+ *     on with mainnet-beta, and at least one form of client-site host trusted in production or
+ *     on mainnet;
  *   - the cluster of the browser bundle: NEXT_PUBLIC_SOLANA_CLUSTER, inlined at build time, must
  *     equal SOLANA_CLUSTER, read at run time. It must be set in production (a production bundle
  *     without it links to mainnet-beta, whatever the server runs on).
@@ -42,6 +47,7 @@ const CONFIG_ERRORS = [
   AuthConfigError,
   ChatConfigError,
   FlagsConfigError,
+  SiteHostConfigError,
 ] as const;
 
 function problemOf(area: string, error: unknown): string {
@@ -96,6 +102,8 @@ export function checkServerReadiness(
   }
   check('jobs', () => readRoutesConfig(env));
   check('rpc relay', () => readRelayConfig(env));
+  // Also read by the relay and the jobs routes: the same message is listed once.
+  check('site hosts', () => readSiteHostTrust(env));
   check('auth', () => getSessionSecret());
   check('auth', () => getSupabaseJwtSecret());
   check('auth', () => getAppUrl());

@@ -28,7 +28,7 @@ function getLaunchpadsHandlers(): LaunchpadsHandlers {
       store,
       chain,
       logger,
-      clientsDomain: runtime.config.clientsDomain,
+      siteHosts: runtime.config.siteHosts,
     }),
     claims: createClaimsService({ store, chain, logger }),
     modifications: createModificationsService({

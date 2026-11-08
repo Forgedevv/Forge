@@ -2,10 +2,10 @@
 import { Keypair } from '@solana/web3.js';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ctx, request, spec } from '../../jobs/__tests__/fakes';
-import { parseLaunchpadRow, StoreError } from '../../jobs/store';
+import { parseLaunchpadRow, StoreError, type LaunchpadRecord } from '../../jobs/store';
 import { LAUNCHPAD_QUOTAS } from '../quotas';
 import { coin } from './fake-chain';
-import { NOW, launchpadsHarness } from './helpers';
+import { NOW, launchpadsHarness, WORKERS_SUBDOMAIN } from './helpers';
 
 const owner = Keypair.generate().publicKey.toBase58();
 const other = Keypair.generate().publicKey.toBase58();
@@ -159,6 +159,59 @@ describe('GET /api/launchpads', () => {
       'thief-pad': 'https://thief-pad.sites.example.com',
       'own-pad': 'https://own-pad.sites.example.com',
     });
+  });
+
+  it('links the exact workers.dev host of the launchpad, never another one', async () => {
+    const list = async (harness: ReturnType<typeof launchpadsHarness>) =>
+      Object.fromEntries(
+        (
+          (await (
+            await harness.handlers.list(request('GET', '/api/launchpads', { wallet: owner }))
+          ).json()) as { launchpads: { slug: string; siteUrl: unknown }[] }
+        ).launchpads.map((l) => [l.slug, l.siteUrl]),
+      );
+    const host = (slug: string, sub = WORKERS_SUBDOMAIN) => `lp-${slug}.${sub}.workers.dev`;
+    const add = (harness: ReturnType<typeof launchpadsHarness>) => {
+      const at = (slug: string, status: LaunchpadRecord['status'], siteHost: string) =>
+        harness.store.addLaunchpad(owner, { slug, status, siteHost });
+      at('moonpad', 'live', host('moonpad'));
+      at('sleepy-pad', 'sleeping', host('sleepy-pad'));
+      at('cut-pad', 'disabled', host('cut-pad'));
+      at('other-sub', 'live', host('other-sub', 'othersub'));
+      at('thief-pad', 'live', host('moonpad'));
+      at('preview-pad', 'live', `pv-preview-pad-abcdefghijkl.${WORKERS_SUBDOMAIN}.workers.dev`);
+      at('old-pad', 'live', 'lp-old-pad.vercel.app');
+    };
+    add(h);
+    expect(await list(h)).toEqual({
+      moonpad: `https://${host('moonpad')}`,
+      'sleepy-pad': `https://${host('sleepy-pad')}`,
+      'cut-pad': null,
+      // Not trusted: back to the custom domain of the launchpad.
+      'other-sub': 'https://other-sub.sites.example.com',
+      'thief-pad': 'https://thief-pad.sites.example.com',
+      'preview-pad': 'https://preview-pad.sites.example.com',
+      'old-pad': 'https://lp-old-pad.vercel.app',
+    });
+    // Mainnet (no Vercel, no clients domain yet): only the trusted workers.dev hosts are links.
+    const mainnet = launchpadsHarness({
+      clientsDomain: null,
+      siteHosts: { trustVercelApp: false },
+    });
+    add(mainnet);
+    expect(await list(mainnet)).toEqual({
+      moonpad: `https://${host('moonpad')}`,
+      'sleepy-pad': `https://${host('sleepy-pad')}`,
+      'cut-pad': null,
+      'other-sub': null,
+      'thief-pad': null,
+      'preview-pad': null,
+      'old-pad': null,
+    });
+    // Without CF_WORKERS_SUBDOMAIN no workers.dev host is trusted.
+    const unset = launchpadsHarness({ clientsDomain: null, siteHosts: { workersSubdomain: null } });
+    unset.store.addLaunchpad(owner, { siteHost: host('moonpad') });
+    expect(Object.values(await list(unset))).toEqual([null]);
   });
 
   it('reads site_host from the row, shape checked (a malformed value is never linked)', () => {

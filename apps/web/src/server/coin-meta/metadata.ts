@@ -1,4 +1,10 @@
-import { FailedStage, JobStatus, LaunchpadStatus, trustedSiteHost } from '@forge/shared';
+import {
+  FailedStage,
+  JobStatus,
+  LaunchpadStatus,
+  trustedSiteHost,
+  type SiteHostTrust,
+} from '@forge/shared';
 import { z } from 'zod';
 
 /*
@@ -88,21 +94,22 @@ const StoredCoin = z.object({
 /**
  * The metadata JSON of `record`'s coin, or null when its spec does not hold a usable coin. The
  * name and symbol are exactly those of the spec, which the signer put on-chain. `external_url` is
- * the site: its recorded host when the builder found one, else `<slug>.<CLIENTS_DOMAIN>`.
+ * the site: its recorded host when the builder recorded one and it is trusted (trustedSiteHost,
+ * site-hosts.ts), else `<slug>.<CLIENTS_DOMAIN>`.
  */
 export function buildCoinMetadata(
   record: CoinMetaRecord,
-  clientsDomain: string | null,
+  siteHosts: SiteHostTrust,
 ): CoinMetadata | null {
   const parsed = StoredCoin.safeParse(record.spec);
   if (!parsed.success) return null;
   const { launchpadCoin, theme } = parsed.data;
   const image = httpsUrl(launchpadCoin.imageUrl) ?? httpsUrl(theme?.logoUrl);
-  const recorded = trustedSiteHost(record.siteHost, record.slug, clientsDomain);
+  const recorded = trustedSiteHost(record.siteHost, record.slug, siteHosts);
   const siteUrl = recorded
     ? `https://${recorded}`
-    : clientsDomain
-      ? `https://${record.slug}.${clientsDomain}`
+    : siteHosts.clientsDomain
+      ? `https://${record.slug}.${siteHosts.clientsDomain}`
       : null;
   return {
     name: launchpadCoin.name,
