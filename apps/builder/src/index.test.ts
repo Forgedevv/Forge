@@ -233,7 +233,7 @@ describe('Cloudflare hosting settings', () => {
     );
   });
 
-  it('are refused on mainnet-beta until the cut and the sleep cycle run on Cloudflare', () => {
+  it('are refused on mainnet-beta until the cut of disabled sites runs on Cloudflare', () => {
     const mainnet = {
       SOLANA_CLUSTER: 'mainnet-beta',
       TELEGRAM_BOT_TOKEN: 'telegram-bot-token',
@@ -241,7 +241,7 @@ describe('Cloudflare hosting settings', () => {
     };
     expect(() => checkStartupConfig(baseEnv(mainnet))).not.toThrow(/BUILDER_SITE_HOSTING/);
     expect(errorOf(() => checkStartupConfig(baseEnv({ ...mainnet, ...CF_ENV })))).toMatch(
-      /BUILDER_SITE_HOSTING=cloudflare is refused on mainnet-beta .*CF-10, CF-11/,
+      /BUILDER_SITE_HOSTING=cloudflare is refused on mainnet-beta .*CF-11/,
     );
   });
 
@@ -465,6 +465,8 @@ describe('builder process', () => {
       }
       expect(stub.find('POST', '/rest/v1/rpc/take_build_job').length).toBeGreaterThan(0);
       expect(builder.scheduler).toBeDefined();
+      // Vercel: no build slots (Vercel builds remotely; the jobs alone limit the sandbox).
+      expect(builder.slots).toBeUndefined();
       // Disabled launchpads are swept at startup.
       for (let i = 0; i < 100 && stub.find('GET', '/rest/v1/launchpads').length === 0; i++) {
         await new Promise((r) => setTimeout(r, 10));
@@ -607,7 +609,7 @@ describe('builder process', () => {
     }
   });
 
-  it('in Cloudflare mode, starts without any Vercel setting and without the Vercel upkeep', async () => {
+  it('in Cloudflare mode, starts without any Vercel setting, with the sleep cycle on build slots', async () => {
     jobsRoot = await mkdtemp(path.join(tmpdir(), 'forge-builder-start-'));
     const stub = stubFetch([
       { method: 'POST', path: '/rest/v1/rpc/fail_stale_jobs', handler: () => json([]) },
@@ -631,6 +633,7 @@ describe('builder process', () => {
         ...CF_ENV,
         VERCEL_TOKEN: undefined,
         VERCEL_TEAM_ID: undefined,
+        BUILDER_CONCURRENCY: '2',
       },
       logger,
       handleSignals: false,
@@ -638,8 +641,11 @@ describe('builder process', () => {
       gatewayPort: 0,
     });
     try {
-      expect(builder.scheduler).toBeUndefined();
-      expect(warnings.join('\n')).toMatch(/not ported yet \(CF-10, CF-11\)/);
+      // The Cloudflare upkeep runs (the sleep cycle, first pass after 10 minutes); jobs and sleep
+      // packagings share the worker's concurrency as build slots.
+      expect(builder.scheduler).toBeDefined();
+      expect(builder.slots?.capacity).toBe(2);
+      expect(warnings.join('\n')).toMatch(/cut of disabled sites is not ported yet \(CF-11\)/);
       for (
         let i = 0;
         i < 100 && stub.find('POST', '/rest/v1/rpc/take_build_job').length === 0;

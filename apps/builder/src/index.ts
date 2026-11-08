@@ -5,6 +5,7 @@ import { requireAddresses } from '@forge/core';
 import { OPS, SolanaCluster } from '@forge/shared';
 import { z } from 'zod';
 import { createAlerter } from './alerts.js';
+import { BuildSlots } from './build-slots.js';
 import {
   checkCloudflareAccount,
   cloudflareSettingsFromEnv,
@@ -47,9 +48,11 @@ import {
 } from './signer-client.js';
 import { enforceDisabledLaunchpads } from './disable.js';
 import { isRelayTokenSecret } from './relay-token.js';
-import { startSleepScheduler, type SleepScheduler } from './sleep.js';
+import { runSleepCycle, startSleepScheduler, type SleepScheduler } from './sleep.js';
+import { startSiteUpkeep, type UpkeepTask } from './upkeep.js';
 import { createVercelClient, pickProjectEnv, vercelOptionsFromEnv } from './vercel.js';
 import { defaultMaxJobMs, type Worker, type WorkerLogger } from './worker.js';
+import { loadWorkerEnv } from './worker/config.js';
 import { sanitizeError } from './worker/messages.js';
 import { createWorkerLogger, runWorker } from './worker/run.js';
 
@@ -70,10 +73,11 @@ import { createWorkerLogger, runWorker } from './worker/run.js';
  *
  * Hosting of the client sites (`BUILDER_SITE_HOSTING`): `vercel` (default) is the Vercel pipeline,
  * unchanged. `cloudflare` publishes previews and releases on Cloudflare Workers (pipeline/
- * cloudflare-*.ts) and needs no Vercel setting. Until the sleep cycle and the cut of disabled
- * sites are ported to Cloudflare (CF-10, CF-11), they do not run in that mode, and the mode is
- * refused on mainnet-beta: the kill switch must cut a Cloudflare site before anything goes live
- * there.
+ * cloudflare-*.ts) and needs no Vercel setting; the sleep cycle packages sites in the sandbox,
+ * so jobs and sleep packagings share `BUILDER_CONCURRENCY` build slots (build-slots.ts). Until
+ * the cut of disabled sites is ported to Cloudflare (CF-11), it does not run in that mode, and the
+ * mode is refused on mainnet-beta: the kill switch must cut a Cloudflare site before anything goes
+ * live there.
  */
 
 const intFromEnv = (def: number, min: number, max: number) =>
@@ -119,8 +123,8 @@ const BuilderEnvSchema = z.object({
   /**
    * Hosting of the client sites. `vercel` (default): the Vercel pipeline. `cloudflare`: previews
    * and releases on Cloudflare Workers, the account checked at start-up (cloudflare/startup.ts);
-   * refused on mainnet-beta until the sleep cycle and the cut are ported (CF-10, CF-11). Removed
-   * with the Vercel code (CF-15).
+   * refused on mainnet-beta until the cut of disabled sites is ported (CF-11). Removed with the
+   * Vercel code (CF-15).
    */
   BUILDER_SITE_HOSTING: z.enum(['vercel', 'cloudflare']).default('vercel'),
   BUILDER_SLEEP_ENABLED: boolFromEnv(true),
@@ -211,7 +215,7 @@ export function checkStartupConfig(env: Record<string, string | undefined>): {
   }
   if (config.BUILDER_SITE_HOSTING === 'cloudflare' && config.SOLANA_CLUSTER === 'mainnet-beta') {
     throw new Error(
-      'BUILDER_SITE_HOSTING=cloudflare is refused on mainnet-beta until the cut of disabled sites and the sleep cycle run on Cloudflare (CF-10, CF-11)',
+      'BUILDER_SITE_HOSTING=cloudflare is refused on mainnet-beta until the cut of disabled sites runs on Cloudflare (CF-11)',
     );
   }
   const cloudflare =
@@ -312,7 +316,10 @@ export function pipelineGateway(
 export interface BuilderProcess {
   worker: Worker;
   gateway: Gateway;
+  /** Site upkeep: the Vercel scheduler, or the Cloudflare tasks (upkeep.ts). */
   scheduler: SleepScheduler | undefined;
+  /** Build slots shared by the jobs and the site upkeep (Cloudflare hosting only). */
+  slots: BuildSlots | undefined;
   /**
    * Graceful shutdown: site upkeep (disabled sweep, sleep cycle), worker (running jobs get their
    * grace period), gateway.
@@ -452,23 +459,32 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
     serviceRoleKey: config.SUPABASE_SERVICE_ROLE_KEY,
   });
   const isPaused = () => flags.getFlag('deploys_paused');
+  const cfClient =
+    cloudflare === null
+      ? undefined
+      : createCloudflareClient({
+          token: cloudflare.token,
+          accountId: cloudflare.accountId,
+          plan: cloudflare.plan,
+          compatibilityDate: cloudflare.compatibilityDate,
+          ...(cloudflare.zoneId !== undefined ? { zoneId: cloudflare.zoneId } : {}),
+          ...(cloudflare.clientsDomain !== undefined
+            ? { clientsDomain: cloudflare.clientsDomain }
+            : {}),
+        });
+  const repoSource = createGithubRepoSource({ org: githubOptions.org, github });
+  // Cloudflare: a sleep or wake-up packages the site in the sandbox, in this process. Jobs and
+  // those packagings share the worker's concurrency as build slots (build-slots.ts).
+  const slots =
+    cloudflare === null ? undefined : new BuildSlots(loadWorkerEnv(env).BUILDER_CONCURRENCY);
 
   const deps: PipelineDeps = {
     github,
     ...(vercel !== undefined ? { vercel } : {}),
-    ...(cloudflare !== null
+    ...(cloudflare !== null && cfClient !== undefined
       ? {
           cloudflare: {
-            client: createCloudflareClient({
-              token: cloudflare.token,
-              accountId: cloudflare.accountId,
-              plan: cloudflare.plan,
-              compatibilityDate: cloudflare.compatibilityDate,
-              ...(cloudflare.zoneId !== undefined ? { zoneId: cloudflare.zoneId } : {}),
-              ...(cloudflare.clientsDomain !== undefined
-                ? { clientsDomain: cloudflare.clientsDomain }
-                : {}),
-            }),
+            client: cfClient,
             workersSubdomain: cloudflare.workersSubdomain,
             customDomains: cloudflare.zoneId !== undefined,
             packageSite,
@@ -477,7 +493,7 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
           isPaused,
         }
       : {}),
-    repoSource: createGithubRepoSource({ org: githubOptions.org, github }),
+    repoSource,
     runner,
     buildSite,
     gateway: pipelineGateway(gateway, costStore),
@@ -530,45 +546,79 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
     env,
     logger,
     handleSignals: false,
+    ...(slots !== undefined ? { slots } : {}),
   });
 
-  // Site upkeep: disabled launchpads are cut (always, from startup on), and the sleep cycle runs
-  // when enabled. Both still deploy on Vercel: with Cloudflare hosting they do not run until they
-  // are ported (CF-10, CF-11).
+  // Site upkeep. Vercel: disabled launchpads are cut (always, from startup on), and the sleep
+  // cycle runs when enabled, one task at a time. Cloudflare: the sleep cycle (when enabled) on its
+  // own timer, packaging in the build slots; the cut of disabled sites is not ported yet (CF-11).
   const verified = new Map<string, string>();
   const rpcRelayTokenSecret = config.RPC_RELAY_TOKEN_SECRET;
-  if (vercel === undefined) {
+  let scheduler: SleepScheduler | undefined;
+  if (cloudflare !== null && cfClient !== undefined) {
     logger.warn(
       {},
-      'Cloudflare hosting: the sleep cycle and the cut of disabled sites are not ported yet (CF-10, CF-11) and do not run',
+      'Cloudflare hosting: the cut of disabled sites is not ported yet (CF-11) and does not run',
+    );
+    const siteCloudflare = {
+      client: cfClient,
+      workersSubdomain: cloudflare.workersSubdomain,
+      customDomains: cloudflare.zoneId !== undefined,
+      packageSite,
+      repoSource,
+      runner,
+      sandboxUid: sandboxConfig.uid,
+      sandboxGid: sandboxConfig.gid,
+      ...(slots !== undefined ? { slots } : {}),
+    };
+    const tasks: UpkeepTask[] = [];
+    if (config.BUILDER_SLEEP_ENABLED) {
+      tasks.push({
+        name: 'sleep cycle',
+        initialDelayMs: 10 * 60_000,
+        intervalMs: config.BUILDER_SLEEP_INTERVAL_HOURS * 3_600_000,
+        run: (signal) =>
+          runSleepCycle(
+            {
+              store,
+              github,
+              cloudflare: siteCloudflare,
+              projectEnv,
+              rpcRelayTokenSecret,
+              logger,
+              alerter,
+              isPaused,
+            },
+            signal,
+          ),
+      });
+    }
+    scheduler = startSiteUpkeep(logger, tasks);
+  } else if (vercel !== undefined) {
+    scheduler = startSleepScheduler(
+      { store, github, vercel, projectEnv, rpcRelayTokenSecret, logger, alerter, isPaused },
+      {
+        intervalMs: config.BUILDER_SLEEP_INTERVAL_HOURS * 3_600_000,
+        sleepEnabled: config.BUILDER_SLEEP_ENABLED,
+        disableIntervalMs: config.BUILDER_DISABLED_SWEEP_MINUTES * 60_000,
+        enforceDisabled: (signal) =>
+          enforceDisabledLaunchpads(
+            {
+              store,
+              github,
+              vercel,
+              projectEnv,
+              rpcRelayTokenSecret,
+              logger,
+              alerter,
+              isPaused,
+              verified,
+            },
+            signal,
+          ),
+      },
     );
   }
-  const scheduler: SleepScheduler | undefined =
-    vercel === undefined
-      ? undefined
-      : startSleepScheduler(
-          { store, github, vercel, projectEnv, rpcRelayTokenSecret, logger, alerter, isPaused },
-          {
-            intervalMs: config.BUILDER_SLEEP_INTERVAL_HOURS * 3_600_000,
-            sleepEnabled: config.BUILDER_SLEEP_ENABLED,
-            disableIntervalMs: config.BUILDER_DISABLED_SWEEP_MINUTES * 60_000,
-            enforceDisabled: (signal) =>
-              enforceDisabledLaunchpads(
-                {
-                  store,
-                  github,
-                  vercel,
-                  projectEnv,
-                  rpcRelayTokenSecret,
-                  logger,
-                  alerter,
-                  isPaused,
-                  verified,
-                },
-                signal,
-              ),
-          },
-        );
 
   let stopping: Promise<void> | undefined;
   const stop = (): Promise<void> => {
@@ -597,7 +647,7 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
     process.once('SIGINT', () => onSignal('SIGINT'));
   }
 
-  return { worker, gateway, scheduler, stop };
+  return { worker, gateway, scheduler, slots, stop };
 }
 
 /** True when this module is the process entry point (`tsx src/index.ts`, `node dist/index.js`). */

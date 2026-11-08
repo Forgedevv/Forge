@@ -28,8 +28,17 @@ the sandbox can neither receive it nor reach `api.cloudflare.com`. With
   written right after the deployment, with no listing and no wait; the launchpad's previews are
   then deleted (`src/pipeline/cloudflare-release.ts`).
 
-The sleep cycle and the cut of disabled sites still run on Vercel only: in Cloudflare mode they
-do not run (CF-10, CF-11), and the mode is refused on mainnet-beta.
+- sleep and wake-up (`src/sleep.ts`, `src/pipeline/cloudflare-mode.ts`): the `mode` commit on
+  the default branch is packaged in a fresh folder and deployed on `lp-<slug>` as a version
+  annotated `forge1:mode-<mode>:<sha>`, with the live site's bindings; `deploys_paused` is read
+  again before the commit, the version and the deployment, the launchpad right before the
+  deployment; `site_host` does not change. Each packaging takes a build slot
+  (`src/build-slots.ts`): the worker takes one per job before claiming it, so jobs and sleep
+  packagings never exceed `BUILDER_CONCURRENCY` together. In Cloudflare mode the upkeep tasks run
+  on their own timers (`src/upkeep.ts`).
+
+The cut of disabled sites still runs on Vercel only: in Cloudflare mode it does not run (CF-11),
+and the mode is refused on mainnet-beta.
 
 ## Vercel deployments
 
