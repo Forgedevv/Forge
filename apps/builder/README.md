@@ -5,6 +5,17 @@ scans its changes, builds the site, pushes to the client repository, deploys pre
 and asks the signer to wire up Meteora. Task sheet: `tasks/04-BUILDER.md`; sandbox and images:
 `docker/README.md`; threat model: `docs/SECURITY.md`; configuration: `.env.example`.
 
+## Cloudflare hosting (in progress)
+
+Client sites move to Cloudflare Workers (`SPEC-CLOUDFLARE.md`, design B: static Next export served
+as Worker assets, plus a small FORGE-written API Worker). `src/cloudflare/` holds the API client
+(versions, deployments, `workers.dev` routes, custom domains, scripts), the assets upload
+(manifest, session, buckets, completion token), the Worker names and version annotations, the
+FORGE maintenance and stub Workers, and the start-up checks. The token is used from the host only:
+the sandbox can neither receive it nor reach `api.cloudflare.com`. With
+`BUILDER_SITE_HOSTING=cloudflare` the builder checks the account at start-up (active token,
+`workers.dev` subdomain, zone); the pipeline still deploys on Vercel until it is switched over.
+
 ## Vercel deployments
 
 Client projects on Vercel are not linked to GitHub. To deploy a commit, the builder lists its

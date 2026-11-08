@@ -1,9 +1,13 @@
 /**
- * What may enter a sandbox container. Only one secret ever does: the job's short-lived
- * AI gateway token. There is no registry token (`@forge/core` and `@forge/shared` are public
- * npm aliases, decision D26). The Anthropic key, the Supabase service key, the GitHub App
- * key, the Vercel token, any registry token and every other host secret are refused, by
- * name and by value.
+ * What may enter a sandbox container, and what it may reach. Only one secret ever does: the
+ * job's short-lived AI gateway token. There is no registry token (`@forge/core` and
+ * `@forge/shared` are public npm aliases, decision D26). The Anthropic key, the Supabase service
+ * key, the GitHub App key, the Cloudflare API token, the Vercel token, any registry token and
+ * every other host secret are refused, by name and by value, and redacted from the output.
+ *
+ * The hosting APIs are called by the builder host only (SPEC-CLOUDFLARE section 6): no egress
+ * preset of a sandbox may reach `api.cloudflare.com` (nor any other Cloudflare, Vercel or GitHub
+ * API host), whatever the operator configures (`egressHostProblem`).
  */
 import { SandboxError } from './errors.js';
 
@@ -18,6 +22,13 @@ export const NEVER_IN_SANDBOX = [
   'SUPABASE_SERVICE_ROLE_KEY',
   'SUPABASE_JWT_SECRET',
   'GITHUB_APP_PRIVATE_KEY',
+  // Cloudflare API token of the builder (client sites on Workers), under its FORGE name and the
+  // names wrangler and other tools read; the account-wide global key too.
+  'FORGE_CF_API_TOKEN',
+  'CLOUDFLARE_API_TOKEN',
+  'CF_API_TOKEN',
+  'CLOUDFLARE_API_KEY',
+  // Removed with the Vercel code (CF-15).
   'VERCEL_TOKEN',
   'SIGNER_HMAC_SECRET',
   'SIGNER_KEYSTORE_PASSPHRASE',
@@ -205,4 +216,31 @@ export function assertNoHostSecrets(input: {
       throw new SandboxError('unsafe_option', `${where} contains a Supabase service role key`);
     }
   }
+}
+
+/**
+ * Domains only the builder host talks to: the Cloudflare API and dashboard (the token that can
+ * rewrite every client site), the Vercel API (until CF-15) and the GitHub API (the GitHub App).
+ * A sandbox egress host may never be, sit under, or cover one of them.
+ */
+export const HOST_ONLY_DOMAINS: readonly string[] = [
+  'cloudflare.com',
+  'vercel.com',
+  'api.github.com',
+];
+
+/**
+ * Why an egress host pattern (`host` or `*.suffix`) cannot be given to a sandbox, or undefined.
+ * `*.com` style patterns that would cover a host-only domain are refused too.
+ */
+export function egressHostProblem(pattern: string): string | undefined {
+  const p = pattern.trim().toLowerCase().replace(/\.$/, '');
+  const wildcard = p.startsWith('*.');
+  const base = wildcard ? p.slice(2) : p;
+  const hit = HOST_ONLY_DOMAINS.find(
+    (d) => base === d || base.endsWith(`.${d}`) || (wildcard && d.endsWith(`.${base}`)),
+  );
+  return hit === undefined
+    ? undefined
+    : `egress host ${p.slice(0, 80)} reaches ${hit}, which only the builder host may call`;
 }

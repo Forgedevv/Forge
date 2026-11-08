@@ -63,7 +63,32 @@ const SRC_ZONES = ['src/theme/', 'src/content/', 'src/components/', 'src/pages/'
 
 /** Basenames (lowercase) that change build, resolution or runtime behavior. Never allowed, even in a free zone. */
 const SPECIAL_BASENAME_RE =
-  /^(?:package\.json|tsconfig(?:\..*)?\.json|jsconfig(?:\..*)?\.json|babel\.config\..*|(?:_)?middleware\..*|instrumentation(?:-client)?\..*|vercel\.json|postcss\.config\..*|tailwind\.config\..*|webpack\.config\..*|turbo\.json|\.npmrc|\.yarnrc.*|\.env.*|\.babelrc.*)$/;
+  /^(?:package\.json|tsconfig(?:\..*)?\.json|jsconfig(?:\..*)?\.json|babel\.config\..*|(?:_)?middleware\..*|instrumentation(?:-client)?\..*|vercel\.json|wrangler\.(?:toml|json|jsonc)|open-next\.config\..*|_headers|_redirects|_routes\.json|_worker\..*|\.assetsignore|\.dev\.vars.*|postcss\.config\..*|tailwind\.config\..*|webpack\.config\..*|turbo\.json|\.npmrc|\.yarnrc.*|\.env.*|\.babelrc.*)$/;
+
+/**
+ * Files and folders of a hosting platform, wherever they are: Cloudflare Workers and wrangler
+ * (`wrangler.toml|json|jsonc`, `.dev.vars*`, `.wrangler/`), OpenNext (`open-next.config.*`,
+ * `.open-next/`), the static assets configuration Cloudflare and Pages read (`_headers`,
+ * `_redirects`, `_routes.json`, `_worker.*`, `.assetsignore`) and Vercel (`vercel.json`,
+ * `.vercel/`). The builder writes the hosting configuration of a site itself (its headers go in
+ * the version metadata, never in a file of the build): an agent file of this kind is refused with
+ * its own rule, before any zone check, so the reason is clear. `SPECIAL_BASENAME_RE` lists the
+ * same names (defence in depth).
+ */
+const HOSTING_BASENAME_RE =
+  /^(?:wrangler\.(?:toml|json|jsonc)|open-next\.config\..*|_headers|_redirects|_routes\.json|_worker\..*|\.assetsignore|\.dev\.vars.*|vercel\.json)$/;
+const HOSTING_FOLDERS = new Set(['.wrangler', '.open-next', '.vercel']);
+
+function hostingFileReason(segments: readonly string[]): string | null {
+  const base = segments[segments.length - 1] ?? '';
+  if (HOSTING_BASENAME_RE.test(base)) {
+    return `hosting configuration file "${base}" is not allowed (the builder writes the hosting configuration)`;
+  }
+  const folder = segments.slice(0, -1).find((s) => HOSTING_FOLDERS.has(s));
+  return folder === undefined
+    ? null
+    : `hosting folder "${folder}/" is not allowed (build output of a hosting tool)`;
+}
 
 export function extensionOf(path: string): string {
   const base = path.slice(path.lastIndexOf('/') + 1);
@@ -167,6 +192,8 @@ export function classifyPath(path: string): ZoneClass {
       reason: 'patch file (patch-package / patches/)',
     };
   }
+  const hosting = hostingFileReason(segments);
+  if (hosting !== null) return { zone: 'blocked', rule: 'hosting-config', reason: hosting };
   if (lower === 'src/forge' || lower.startsWith('src/forge/')) {
     return { zone: 'blocked', rule: 'forge-locked-zone', reason: 'src/forge/ is locked' };
   }

@@ -4,6 +4,7 @@
  */
 import path from 'node:path';
 import { z } from 'zod';
+import { egressHostProblem } from './policy.js';
 
 /** Content-addressed image reference: a registry digest or a local image ID. */
 export const PINNED_IMAGE_RE =
@@ -194,6 +195,12 @@ export function resolveSandboxConfig(input: SandboxConfig): ResolvedSandboxConfi
     );
   }
   const c = parsed.data;
+  // The hosting APIs (api.cloudflare.com above all) are reachable from the host only.
+  const egressProblems = [
+    ...(c.egressHosts?.npm ?? []).map((h) => egressHostProblem(h)),
+    c.gateway ? egressHostProblem(c.gateway.host) : undefined,
+  ].filter((p): p is string => p !== undefined);
+  if (egressProblems.length > 0) throw new Error(`sandbox config: ${egressProblems.join('; ')}`);
   return {
     image: c.image,
     proxyImage: c.proxyImage,

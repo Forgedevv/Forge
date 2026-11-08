@@ -23,13 +23,28 @@ trading, wallet and claim logic is provided by FORGE and is locked.
 - Anything under `src/forge/`: wallet, trading, coin creation, claims and transactions. Keep using
   the components and hooks it exports, exactly where the pages already use them.
 - In `forge.config.json`: `version`, `name`, `slug`, `mode` and `onchain`. Only FORGE writes them.
-- `package.json`, any lockfile, `next.config.*`, `tsconfig*.json`, `tailwind.config.*`,
-  `postcss.config.*`, `vercel.json`, `.env*`, `.npmrc`, middleware, any dotfile or hidden folder,
+- `package.json` (its `scripts`, and the `next`, `react`, `react-dom` and `esbuild` versions above
+  all), any lockfile, `next.config.*`, `tsconfig*.json`, `tailwind.config.*`, `postcss.config.*`,
+  `.env*`, `.npmrc`, middleware, any dotfile or hidden folder,
   `src/pages/api/`, `src/pages/_app.*`, `src/pages/_document.*`, `src/pages/creator-fees.*`,
   `src/components/modes/` (the app shell and the sleeping and maintenance pages),
   `src/components/library/` and `src/components/sections/` (the visual library: import it), and
   anything outside the zones above. Free-zone pages and components may link to `/creator-fees`.
 - You cannot add dependencies or install packages: use what the project already has.
+- No hosting file, anywhere: no `wrangler.toml`/`wrangler.json`/`wrangler.jsonc`,
+  `open-next.config.*`, `_headers`, `_redirects`, `_routes.json`, `_worker.*`, `.assetsignore`,
+  `.dev.vars*`, `vercel.json`, and no `.wrangler/`, `.open-next/` or `.vercel/` folder. FORGE
+  writes the hosting configuration and the security headers of the site itself.
+
+## How the site is published
+
+The site is exported as static files: `next build` prerenders every page to HTML, and those files
+are served as they are. No page code runs on a server: a page renders from its own code and
+`forge.config.json` only, and the coin data comes from the FORGE components at run time, in the
+browser (keep pages free of data-fetching functions, as the security rules say). Add pages as
+plain files (`src/pages/team.tsx`); do not add a dynamic route (a `[param]` file or folder name):
+only the existing `/token/[tokenId]` page is served for every coin, so link a coin to
+`/token/<mint>`.
 
 ## Security rules
 

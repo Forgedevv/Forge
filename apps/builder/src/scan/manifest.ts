@@ -222,6 +222,96 @@ function sectionAt(value: unknown, keys: readonly string[]): unknown {
   return v;
 }
 
+/**
+ * Packages that build the site, and therefore decide what is published: the export of the pages
+ * and their headers (`next`), the rendering (`react`, `react-dom`) and the bundling of the FORGE
+ * site Worker (`esbuild`; `wrangler` and `@opennextjs/cloudflare` if a site ever carries them).
+ * The site the builder publishes is the output of the sandbox build, so an agent that changed one
+ * of them would change the publishing chain itself (rule `forge-toolchain-locked`).
+ */
+export const TOOLCHAIN_PACKAGES: readonly string[] = [
+  'next',
+  'react',
+  'react-dom',
+  'esbuild',
+  'wrangler',
+  '@opennextjs/cloudflare',
+];
+
+/** package.json sections that declare dependencies. */
+const DEPENDENCY_SECTIONS = [
+  'dependencies',
+  'devDependencies',
+  'optionalDependencies',
+  'peerDependencies',
+  'peerDependenciesMeta',
+  'dependenciesMeta',
+  'bundleDependencies',
+  'bundledDependencies',
+] as const;
+
+/** Every declaration of a toolchain package in package.json, as `section>name=spec`. */
+function toolchainEntries(value: unknown): string[] {
+  const out: string[] = [];
+  for (const section of DEPENDENCY_SECTIONS) {
+    const v = sectionAt(value, [section]);
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        if (typeof item === 'string' && TOOLCHAIN_PACKAGES.includes(item)) {
+          out.push(`${section}>${item}`);
+        }
+      }
+    } else if (isPlainObject(v)) {
+      for (const name of TOOLCHAIN_PACKAGES) {
+        if (Object.hasOwn(v, name)) out.push(`${section}>${name}=${JSON.stringify(v[name])}`);
+      }
+    } else if (v !== undefined) {
+      out.push(`${section}=${JSON.stringify(v)}`);
+    }
+  }
+  return out;
+}
+
+/** Line of the first toolchain package declaration in `text`, if any. */
+function lineOfToolchainPackage(text: string): number | null {
+  for (const name of TOOLCHAIN_PACKAGES) {
+    const i = text.indexOf(`"${name}"`);
+    if (i >= 0) return lineAt(text, i);
+  }
+  return null;
+}
+
+/**
+ * `forge-toolchain-locked`: the toolchain packages (`TOOLCHAIN_PACKAGES`: presence, section and
+ * version spec, in every dependency section) and the `scripts` section are exactly the baseline's.
+ * `scripts` decides what `build` runs in the sandbox, so any change there is refused.
+ */
+function checkToolchain(
+  oldValue: unknown,
+  newValue: unknown,
+  newText: string,
+  file: string,
+): Violation[] {
+  const out: Violation[] = [];
+  if (multisetDiff(toolchainEntries(oldValue), toolchainEntries(newValue))) {
+    out.push({
+      rule: 'forge-toolchain-locked',
+      file,
+      line: lineOfToolchainPackage(newText),
+      reason: `change to a build toolchain package (${TOOLCHAIN_PACKAGES.join(', ')}): presence, section or version`,
+    });
+  }
+  if (!deepEqual(sectionAt(oldValue, ['scripts']), sectionAt(newValue, ['scripts']))) {
+    out.push({
+      rule: 'forge-toolchain-locked',
+      file,
+      line: lineOfKey(newText, 'scripts'),
+      reason: '"scripts" changed: the build commands are locked',
+    });
+  }
+  return out;
+}
+
 /** Line of the first FORGE package name in `text`, if any. */
 function lineOfForgePackage(text: string): number | null {
   const m = FORGE_PACKAGE_RE.exec(text);
@@ -275,6 +365,7 @@ export function checkPackageJson(
       reason: `"${name}" changed: overrides, resolutions and patches can replace a FORGE package or one of its dependencies`,
     });
   }
+  out.push(...checkToolchain(oldValue, newValue, newText, file));
   const mentions = (t: string | null): number =>
     t ? (t.match(/patch-package|patchedDependencies/g) ?? []).length : 0;
   if (mentions(newText) > mentions(oldText)) {
@@ -330,13 +421,65 @@ interface LockBlock {
   line: number;
 }
 
+/** A FORGE package (after decoding escapes) or an override/patch section opens a watched block. */
+function isForgeLockLine(line: string, trimmed: string): boolean {
+  return FORGE_PACKAGE_RE.test(decodeLockEscapes(line)) || LOCK_SECTION_RE.test(trimmed);
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+}
+
+const TOOLCHAIN_NAMES_RE = TOOLCHAIN_PACKAGES.map(escapeRegExp).join('|');
 /**
- * Indentation blocks of a text lockfile (YAML-like, yarn, bun.lock) that start at a line naming a
- * FORGE package (after decoding escapes) or opening an override/patch section. Each block keeps
- * its parent keys and its exact indentation, so moving, re-indenting or editing it is a change.
- * Only outermost blocks are kept (a nested one is part of its outer block).
+ * The entry of a toolchain package itself (never a line that only names it as a dependency or a
+ * peer of another package): `next@15.5.28:` and `'next@15.5.28(react@19.3.0)':` (pnpm packages and
+ * snapshots, `/next@...` in older pnpm), `"next@^15.5.0":` (yarn), `"next": ["next@15.5.28", ...`
+ * (bun.lock).
  */
-function lockBlocks(text: string): LockBlock[] {
+const TOOLCHAIN_LOCK_KEY_RE = new RegExp(
+  `^(?:['"]?/?(?:${TOOLCHAIN_NAMES_RE})@|"(?:${TOOLCHAIN_NAMES_RE})"\\s*:\\s*\\[\\s*"(?:${TOOLCHAIN_NAMES_RE})@)`,
+);
+
+function isToolchainLockLine(line: string): boolean {
+  return TOOLCHAIN_LOCK_KEY_RE.test(decodeLockEscapes(line).trim());
+}
+
+/** `node_modules/<name>` of a toolchain package (package-lock.json `packages` keys). */
+const TOOLCHAIN_JSON_KEY_RE = new RegExp(`(?:^|/)node_modules/(?:${TOOLCHAIN_NAMES_RE})$`);
+
+/** Every JSON leaf under a key accepted by `matches`, as `path=value`. */
+function keyedEntries(
+  value: unknown,
+  matches: (key: string) => boolean,
+  path: string[] = [],
+  inside = false,
+): string[] {
+  const here = path.join('>');
+  if (typeof value !== 'object' || value === null) {
+    return inside ? [`${here}=${JSON.stringify(value)}`] : [];
+  }
+  const entries = Array.isArray(value)
+    ? value.map((v, i) => [String(i), v] as const)
+    : Object.entries(value as Record<string, unknown>);
+  const out = entries.flatMap(([k, v]) =>
+    keyedEntries(v, matches, [...path, k], inside || (!Array.isArray(value) && matches(k))),
+  );
+  if (entries.length === 0 && inside) out.push(`${here}={}`);
+  return out;
+}
+
+/**
+ * Indentation blocks of a text lockfile (YAML-like, yarn, bun.lock) that start at a watched line
+ * (by default a line naming a FORGE package, after decoding escapes, or opening an override/patch
+ * section). Each block keeps its parent keys and its exact indentation, so moving, re-indenting
+ * or editing it is a change. Only outermost blocks are kept (a nested one is part of its outer
+ * block).
+ */
+function lockBlocks(
+  text: string,
+  isWatched: (line: string, trimmed: string) => boolean = isForgeLockLine,
+): LockBlock[] {
   const lines = text.split(/\r\n|\r|\n/);
   const indentOf = (l: string): number => l.length - l.trimStart().length;
   const blocks: LockBlock[] = [];
@@ -353,8 +496,7 @@ function lockBlocks(text: string): LockBlock[] {
       parents.pop();
     }
     const trimmed = line.trim();
-    const watched = FORGE_PACKAGE_RE.test(decodeLockEscapes(line)) || LOCK_SECTION_RE.test(trimmed);
-    if (!watched) {
+    if (!isWatched(line, trimmed)) {
       parents.push({ indent, text: trimmed });
       i += 1;
       continue;
@@ -407,14 +549,26 @@ export function checkLockfile(
       },
     ];
   }
+  const toolchain: Violation = {
+    rule: 'forge-toolchain-locked',
+    file,
+    line: null,
+    reason: `lockfile change to a build toolchain package (${TOOLCHAIN_PACKAGES.join(', ')})`,
+  };
   if (base.endsWith('.json')) {
     const a = parseStrictJson(file, oldText);
     const b = parseStrictJson(file, newText);
     if (!b.ok) return [{ ...violation, reason: `lockfile: ${b.reason}` }];
+    const out: Violation[] = [];
     const oldEntries = a.ok ? forgeEntries(a.value) : [];
     const newEntries = forgeEntries(b.value);
-    if (!multisetDiff(oldEntries, newEntries)) return [];
-    return [{ ...violation, line: lineOfForgePackage(newText) }];
+    if (multisetDiff(oldEntries, newEntries)) {
+      out.push({ ...violation, line: lineOfForgePackage(newText) });
+    }
+    const isToolchainKey = (k: string): boolean => TOOLCHAIN_JSON_KEY_RE.test(k);
+    const oldTools = a.ok ? keyedEntries(a.value, isToolchainKey) : [];
+    if (multisetDiff(oldTools, keyedEntries(b.value, isToolchainKey))) out.push(toolchain);
+    return out;
   }
   const out: Violation[] = [];
   const oldBlocks = lockBlocks(oldText);
@@ -425,6 +579,14 @@ export function checkLockfile(
     const added = new Set(multisetExtra(oldKeys, newKeys));
     const first = newBlocks.find((b) => added.has(b.key));
     out.push({ ...violation, line: first?.line ?? null });
+  }
+  const oldTools = lockBlocks(oldText, isToolchainLockLine);
+  const newTools = lockBlocks(newText, isToolchainLockLine);
+  const oldToolKeys = oldTools.map((b) => b.key);
+  const newToolKeys = newTools.map((b) => b.key);
+  if (multisetDiff(oldToolKeys, newToolKeys)) {
+    const added = new Set(multisetExtra(oldToolKeys, newToolKeys));
+    out.push({ ...toolchain, line: newTools.find((b) => added.has(b.key))?.line ?? null });
   }
   if (hiddenSyntaxCount(newText) > hiddenSyntaxCount(oldText)) {
     out.push({
