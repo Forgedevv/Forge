@@ -160,6 +160,12 @@ export interface PipelineDeps {
    * (Cloudflare). A read error counts as set.
    */
   isPaused?: () => Promise<boolean>;
+  /**
+   * The current status of a job (`jobs.status`), null when it does not exist. Read again by the
+   * Cloudflare preview before its Worker is created and before it goes public: a job that left
+   * `building` meanwhile (refunded, failed, taken over) publishes nothing. Absent: not checked.
+   */
+  jobStatus?: (jobId: string) => Promise<string | null>;
   /** Reads a repository branch into memory to prepare the job folder. */
   repoSource: RepoSource;
   runner: SandboxRunner;

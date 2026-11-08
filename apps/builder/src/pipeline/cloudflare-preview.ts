@@ -18,6 +18,7 @@ import {
   cloudflareOf,
   guard,
   jobFields,
+  loadLaunchpad,
   safeAlert,
   type LaunchpadContext,
   type PipelineCloudflare,
@@ -42,7 +43,31 @@ import { PipelineError } from './errors.js';
  * reused (once it passes the probe again); one of the same job for another commit is deleted.
  * Previews of other jobs are left alone. Any failure after the script was created deletes it
  * (not guarded by the abort signal: the job's own Worker is cleanup, never someone else's work).
+ *
+ * The packaging takes minutes: the launchpad (`loadLaunchpad`, refused once disabled by FORGE)
+ * and the job's status (`PipelineDeps.jobStatus`, still `building`) are read again right before
+ * the preview Worker is created and again right before its workers.dev route is turned on (also
+ * for a reused preview). A launchpad cut meanwhile, or a job refunded or failed meanwhile, gets
+ * no public preview: the Worker is deleted and the step stops. A cut that lands after the last
+ * check is caught by the cut itself, which deletes every preview Worker of the launchpad.
  */
+
+/** Throws unless the launchpad is still not disabled and the job still `building`. */
+export async function assertPreviewStillWanted(deps: PipelineDeps, job: JobRow): Promise<void> {
+  await loadLaunchpad(deps, job);
+  if (deps.jobStatus === undefined) return;
+  let status: string | null;
+  try {
+    status = await deps.jobStatus(job.id);
+  } catch {
+    throw new PipelineError('the job status could not be read again: the preview is not published');
+  }
+  if (status !== 'building') {
+    throw new PipelineError(
+      `the job left the building step (${status ?? 'gone'}): the preview is not published`,
+    );
+  }
+}
 
 export interface CloudflarePreviewInput {
   /** The committed (scanned) files. */
@@ -102,6 +127,12 @@ export async function publishCloudflarePreview(
     log.info(jobFields(job, { script: stale.name }), 'stale preview of the job deleted');
   }
   if (reuse !== null) {
+    try {
+      await assertPreviewStillWanted(deps, job);
+    } catch (err) {
+      await deleteScriptQuietly(client, jobCtx, job, reuse.name);
+      throw err;
+    }
     guard(signal);
     await client.setSubdomain(reuse.name, { enabled: true });
     const origin = workersDevOrigin(reuse.name, cf.workersSubdomain);
@@ -121,6 +152,8 @@ export async function publishCloudflarePreview(
   // 2. A new preview Worker. Packaged first: a failed packaging leaves nothing on Cloudflare.
   const site = await packageCommit(deps, job, jobCtx, input.files, vars);
   const script = newPreviewScript(slug, cf.randomBytes);
+  // The packaging took minutes: nothing is created for a launchpad cut or a job gone meanwhile.
+  await assertPreviewStillWanted(deps, job);
   guard(signal);
   const ensured = await client.ensureScript(script);
   if (!ensured.created) {
@@ -136,6 +169,8 @@ export async function publishCloudflarePreview(
       version.id,
       annotations['workers/message'],
     );
+    // Right before the preview becomes reachable: read the launchpad and the job again.
+    await assertPreviewStillWanted(deps, job);
     guard(signal);
     await client.setSubdomain(script, { enabled: true });
     const origin = workersDevOrigin(script, cf.workersSubdomain);

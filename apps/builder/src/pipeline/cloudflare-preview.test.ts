@@ -249,6 +249,87 @@ describe('cloudflare: preview of a new site', () => {
   });
 });
 
+describe('cloudflare: preview of a launchpad cut or a job gone during the build', () => {
+  it('creates no Worker when the launchpad was disabled during the packaging', async () => {
+    const h = harness();
+    h.runner.duringPackage = async (step) => {
+      if (step === 'pages') h.store.setStatus(LAUNCHPAD_ID, 'disabled');
+    };
+    const err = await runStep(h, building()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PipelineError);
+    expect((err as Error).message).toMatch(/disabled by FORGE/);
+    expect(h.cloudflare.count('ensureScript')).toBe(0);
+    expect(h.cloudflare.previewsOf('moonpad')).toEqual([]);
+  });
+
+  it('deletes the Worker, never public, when the launchpad is disabled before workers.dev', async () => {
+    const h = harness();
+    h.cloudflare.onCall = (op) => {
+      if (op === 'deployVersion') h.store.setStatus(LAUNCHPAD_ID, 'disabled');
+    };
+    const err = await runStep(h, building()).catch((e: unknown) => e);
+    expect((err as Error).message).toMatch(/disabled by FORGE/);
+    expect(h.cloudflare.count('ensureScript')).toBe(1);
+    expect(h.cloudflare.count('setSubdomain')).toBe(0);
+    expect(h.cloudflare.count('probe')).toBe(0);
+    expect(h.cloudflare.previewsOf('moonpad')).toEqual([]);
+    expect(h.cloudflare.deleted).toHaveLength(1);
+  });
+
+  it('publishes nothing for a job that left the building step', async () => {
+    // Refunded during the packaging: nothing created.
+    const early = harness();
+    early.deps.jobStatus = async () => 'refunded';
+    const err = await runStep(early, building()).catch((e: unknown) => e);
+    expect((err as Error).message).toMatch(/left the building step \(refunded\)/);
+    expect(early.cloudflare.count('ensureScript')).toBe(0);
+
+    // Failed (taken over) after the deployment: the Worker is deleted before it is public.
+    const late = harness();
+    const statuses = ['building', 'failed'];
+    late.deps.jobStatus = async () => statuses.shift() ?? 'failed';
+    const lateErr = await runStep(late, building()).catch((e: unknown) => e);
+    expect((lateErr as Error).message).toMatch(/left the building step \(failed\)/);
+    expect(late.cloudflare.count('deployVersion')).toBe(1);
+    expect(late.cloudflare.count('setSubdomain')).toBe(0);
+    expect(late.cloudflare.previewsOf('moonpad')).toEqual([]);
+
+    // A job that no longer exists, or a status that cannot be read: nothing published.
+    for (const jobStatus of [
+      async () => null,
+      async (): Promise<string | null> => {
+        throw new Error('database down');
+      },
+    ]) {
+      const h = harness();
+      h.deps.jobStatus = jobStatus;
+      const e = await runStep(h, building()).catch((x: unknown) => x);
+      expect(e).toBeInstanceOf(PipelineError);
+      expect(h.cloudflare.count('ensureScript')).toBe(0);
+    }
+
+    // Still building: published as usual.
+    const ok = harness();
+    ok.deps.jobStatus = async () => 'building';
+    previewUrlOf((await runStep(ok, building())).outcome);
+  });
+
+  it('deletes the reusable preview of an earlier attempt once the launchpad is disabled', async () => {
+    const h = harness();
+    const first = previewUrlOf((await runStep(h, building())).outcome);
+    const enabled = h.cloudflare.count('setSubdomain');
+    h.runner.agent = async (workdir, options) => {
+      await designAgent(workdir, options);
+      h.store.setStatus(LAUNCHPAD_ID, 'disabled');
+    };
+    const err = await runStep(h, building({ attempts: 2 })).catch((e: unknown) => e);
+    expect((err as Error).message).toMatch(/disabled by FORGE/);
+    expect(h.cloudflare.count('setSubdomain')).toBe(enabled);
+    expect(h.cloudflare.deleted).toEqual([scriptOf(first)]);
+    expect(h.cloudflare.previewsOf('moonpad')).toEqual([]);
+  });
+});
+
 describe('cloudflare: preview re-run after a crash', () => {
   it('reuses the preview of an earlier attempt for the same commit', async () => {
     const h = harness();

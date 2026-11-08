@@ -497,6 +497,8 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
             probe: createSiteProbe(),
           },
           isPaused,
+          jobStatus: async (jobId: string) =>
+            (await store.getJobStates([jobId]))[0]?.status ?? null,
         }
       : {}),
     repoSource,
