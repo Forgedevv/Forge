@@ -40,7 +40,7 @@
  * repository.
  *
  * Usage:
- *   node scripts/prepare-template-repo.mjs --out <dir> --pin @forge/core=0.3.1 --pin @forge/shared=0.3.1
+ *   node scripts/prepare-template-repo.mjs --out <dir> --pin @forge/core=0.4.0 --pin @forge/shared=0.4.0
  *     [--typescript 6.0.3] [--dry-run]
  */
 import { execFileSync } from 'node:child_process';
@@ -168,7 +168,51 @@ export const CLOUDFLARE_PACKAGING = Object.freeze({
     'build:worker': 'node src/forge/worker/build.mjs worker',
   }),
   devDependency: 'esbuild',
+  /**
+   * Lowest published version of each FORGE package the site Worker and the build switch work
+   * with: `@forgedevv/shared` 0.4.0 is the first release holding `site-csp.ts`
+   * (`buildSiteCsp`, `siteSecurityHeaders`, `PREVIEW_ROBOTS_HEADER`), which the template imports;
+   * `@forgedevv/core` is released with it (same version, and it depends on that exact shared
+   * release).
+   */
+  minPackageVersions: Object.freeze({
+    '@forge/core': '0.4.0',
+    '@forge/shared': '0.4.0',
+  }),
 });
+
+/**
+ * Compares two exact versions (`x.y.z`, optionally `-prerelease`): negative when `a` is lower. A
+ * prerelease is lower than its release (`0.4.0-rc.1` < `0.4.0`); two prereleases of the same
+ * release compare as text.
+ */
+export function compareExactVersions(a, b) {
+  const parse = (v) => {
+    const match = String(v).match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+    if (!match) throw new PrepareError(`Not an exact version: ${v}.`);
+    return { parts: match.slice(1, 4).map(Number), pre: match[4] };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (x.parts[i] !== y.parts[i]) return x.parts[i] - y.parts[i];
+  }
+  if (x.pre === y.pre) return 0;
+  if (x.pre === undefined) return 1;
+  if (y.pre === undefined) return -1;
+  return x.pre < y.pre ? -1 : 1;
+}
+
+/**
+ * The version a dependency spec of a FORGE package pins (`npm:<public name>@<exact>`), or null
+ * when the spec is anything else.
+ */
+function pinnedVersionOf(name, spec) {
+  const prefix = `npm:${NPM_PACKAGES[name]}@`;
+  if (typeof spec !== 'string' || !spec.startsWith(prefix)) return null;
+  const version = spec.slice(prefix.length);
+  return EXACT_VERSION.test(version) ? version : null;
+}
 
 /** Throws unless the output can be packaged for Cloudflare (`CLOUDFLARE_PACKAGING`). */
 export function assertCloudflarePackaging(files, pkg) {
@@ -189,6 +233,21 @@ export function assertCloudflarePackaging(files, pkg) {
     throw new PrepareError(
       `package.json must pin ${CLOUDFLARE_PACKAGING.devDependency} to an exact version in devDependencies.`,
     );
+  }
+  // The published package must hold what the site imports: a pin of an older release would
+  // install a @forgedevv/shared without site-csp.ts, and every client build would fail.
+  for (const [name, minimum] of Object.entries(CLOUDFLARE_PACKAGING.minPackageVersions)) {
+    const version = pinnedVersionOf(name, pkg.dependencies?.[name]);
+    if (version === null) {
+      throw new PrepareError(
+        `package.json must depend on ${name} as npm:${NPM_PACKAGES[name]}@<exact version>.`,
+      );
+    }
+    if (compareExactVersions(version, minimum) < 0) {
+      throw new PrepareError(
+        `${name} is pinned to ${version}: the Cloudflare packaging needs ${NPM_PACKAGES[name]} ${minimum} or later (publish it first, then pin it).`,
+      );
+    }
   }
 }
 

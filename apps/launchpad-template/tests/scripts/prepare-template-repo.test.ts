@@ -9,6 +9,7 @@ import {
   GIT_READ_COMMANDS,
   PrepareError,
   assertCloudflarePackaging,
+  compareExactVersions,
   NPM_PACKAGES,
   VERCEL_JSON,
   assertPinsMatchWorkspace,
@@ -139,6 +140,10 @@ describe('prepare-template-repo: Cloudflare packaging (design B)', () => {
   it('refuses an output that cannot be packaged for Cloudflare', () => {
     const pkg = {
       scripts: { ...CLOUDFLARE_PACKAGING.scripts },
+      dependencies: {
+        '@forge/core': 'npm:@forgedevv/core@0.4.0',
+        '@forge/shared': 'npm:@forgedevv/shared@0.4.0',
+      },
       devDependencies: { esbuild: '0.28.2' },
     };
     const files = [...CLOUDFLARE_PACKAGING.files];
@@ -158,6 +163,60 @@ describe('prepare-template-repo: Cloudflare packaging (design B)', () => {
     expect(() => assertCloudflarePackaging(files, { ...pkg, devDependencies: {} })).toThrow(
       /esbuild/,
     );
+  });
+
+  it('refuses a pin of a FORGE package released before the site CSP moved to shared', () => {
+    const pkg = (core: string, shared: string) => ({
+      scripts: { ...CLOUDFLARE_PACKAGING.scripts },
+      dependencies: {
+        '@forge/core': `npm:@forgedevv/core@${core}`,
+        '@forge/shared': `npm:@forgedevv/shared@${shared}`,
+      },
+      devDependencies: { esbuild: '0.28.2' },
+    });
+    const files = [...CLOUDFLARE_PACKAGING.files];
+    expect(CLOUDFLARE_PACKAGING.minPackageVersions).toEqual({
+      '@forge/core': '0.4.0',
+      '@forge/shared': '0.4.0',
+    });
+    for (const ok of ['0.4.0', '0.4.1', '0.10.0', '1.0.0']) {
+      expect(() => assertCloudflarePackaging(files, pkg(ok, ok)), ok).not.toThrow();
+    }
+    expect(() => assertCloudflarePackaging(files, pkg('0.4.0', '0.3.1'))).toThrow(
+      /@forge\/shared is pinned to 0\.3\.1.*0\.4\.0 or later/,
+    );
+    expect(() => assertCloudflarePackaging(files, pkg('0.3.1', '0.4.0'))).toThrow(
+      /@forge\/core is pinned to 0\.3\.1/,
+    );
+    expect(() => assertCloudflarePackaging(files, pkg('0.4.0', '0.4.0-rc.1'))).toThrow(
+      /@forge\/shared/,
+    );
+    expect(() =>
+      assertCloudflarePackaging(files, {
+        ...pkg('0.4.0', '0.4.0'),
+        dependencies: { '@forge/core': 'npm:@forgedevv/core@0.4.0', '@forge/shared': '^0.4.0' },
+      }),
+    ).toThrow(/@forge\/shared as npm:@forgedevv\/shared@<exact version>/);
+    expect(() =>
+      assertCloudflarePackaging(files, { ...pkg('0.4.0', '0.4.0'), dependencies: {} }),
+    ).toThrow(/@forge\/core/);
+  });
+
+  it('refuses to prepare the template with an old pin, even one matching an old workspace', () => {
+    const old = { '@forge/core': '0.3.1', '@forge/shared': '0.3.1' };
+    expect(() =>
+      prepareTemplateRepo({ out: freshOut(), pins: old, workspaceVersions: old, dryRun: true }),
+    ).toThrow(/0\.4\.0 or later/);
+  });
+
+  it('orders exact versions like semver (prereleases before their release)', () => {
+    expect(compareExactVersions('0.4.0', '0.4.0')).toBe(0);
+    expect(compareExactVersions('0.3.9', '0.4.0')).toBeLessThan(0);
+    expect(compareExactVersions('0.10.0', '0.9.9')).toBeGreaterThan(0);
+    expect(compareExactVersions('0.4.0-rc.1', '0.4.0')).toBeLessThan(0);
+    expect(compareExactVersions('0.4.0', '0.4.0-rc.1')).toBeGreaterThan(0);
+    expect(compareExactVersions('0.4.0-rc.1', '0.4.0-rc.2')).toBeLessThan(0);
+    expect(() => compareExactVersions('0.4', '0.4.0')).toThrow(PrepareError);
   });
 });
 

@@ -4,7 +4,10 @@ All notable changes to `@forge/shared`, published on npm as `@forgedevv/shared` 
 `@forgedevv/core` (same version). Versions follow semantic versioning. Changes before 0.3.0 are
 listed in the `@forge/core` changelog.
 
-## Unreleased
+## 0.4.0 — 2026-11-08
+
+Released with `@forgedevv/core` 0.4.0. Publish it before preparing the template repository:
+the template imports `site-csp.ts`, and `prepare-template-repo` refuses a pin below 0.4.0.
 
 ### Added (client sites on Cloudflare Workers)
 
