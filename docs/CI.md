@@ -36,7 +36,7 @@ Google Fonts; GitHub-hosted runners have it.
 ### Tests that need a network, a secret or Docker
 
 No suite in the default run calls the network, a database or a real key: RPC, Supabase, GitHub,
-Vercel and Anthropic calls are mocked, and the servers some tests start only listen on loopback.
+Cloudflare, Vercel and Anthropic calls are mocked, and the servers some tests start only listen on loopback.
 The suites below need something external, and skip themselves when it is not set, so they do not
 run in CI:
 

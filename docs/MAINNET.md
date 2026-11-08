@@ -1,8 +1,8 @@
 # MAINNET — configuration reference
 
-One place to fill every mainnet environment file. Built from the code (zod schemas and env readers) at `main` e9c27d9; each section names the files it was read from. If a row disagrees with the code, the code wins: fix this file. Values are never written here: only fixed public ids that already live in the repo.
+One place to fill every mainnet environment file. Built from the code (zod schemas and env readers) at `main` e9c27d9, and for the Cloudflare hosting of the client sites (D37) at `agent/cloudflare` 5d9bf1c; each section names the files it was read from. If a row disagrees with the code, the code wins: fix this file. Values are never written here: only fixed public ids that already live in the repo.
 
-Related: `docs/OPERATIONS.md` (alerts, kill switches, day-to-day), `docs/INTERFACES.md` §8 (which service reads what), `docs/DECISIONS.md` (D7, D33, D34, D35), `docs/METEORA.md` (fees and referral accounts), `tasks/07-MAINNET.md` (launch plan).
+Related: `docs/OPERATIONS.md` (alerts, kill switches, day-to-day), `docs/INTERFACES.md` §8 (which service reads what), `docs/DECISIONS.md` (D7, D33, D34, D35, D37: client sites on Cloudflare Workers), `docs/METEORA.md` (fees and referral accounts), `tasks/07-MAINNET.md` (launch plan).
 
 ## 0. How to read
 
@@ -25,9 +25,17 @@ Related: `docs/OPERATIONS.md` (alerts, kill switches, day-to-day), `docs/INTERFA
 | Platform fee on our own swaps (before graduation): 30 bps | `FEES.platformFeeBps`, `packages/shared/src/constants.ts:16` | D7; paid to `FORGE_PLATFORM_FEE_WALLET` |
 | Migration threshold 10 SOL, creation $33, modification $5.5 | `packages/shared` | not environment |
 
-## 2. apps/web (Vercel project of the FORGE site)
+## 2. apps/web (the FORGE site, on its VPS behind the Cloudflare tunnel)
 
-Set in the Vercel project (Production). Read at start-up by `instrumentation.ts` -> `src/server/readiness.ts`: every problem is logged by variable name (`server_not_ready`) and `GET /api/health` answers 503 `{ ok: false, code }` (`config_invalid` or `cluster_mismatch`) until fixed. Check it after every deployment.
+The web does not run on Vercel or on Workers (D37). It runs on its own VPS, **not the builder's** (a sandbox escape on the builder host would otherwise reach the web's secrets), as one Node process behind a **named Cloudflare tunnel** (`cloudflared` as a systemd service, never a quick tunnel: `*.trycloudflare.com` is already refused for `SIGNER_COIN_METADATA_URL`). Hosting requirements, none of which the code can check for you:
+
+- start Next with `next start -H 127.0.0.1 -p 3000`, so the app answers the tunnel only; from another host, `curl -m5 http://<web VPS address>:3000/` must time out (`ss -ltn` shows `127.0.0.1:3000` only). If the app listened elsewhere, a client could reach it around Cloudflare and choose its own address;
+- firewall: nothing inbound but SSH;
+- `FORGE_TRUSTED_PROXY=cloudflare` (below);
+- a systemd timer for the upload sweep (`POST /api/internal/uploads/sweep`, section 2.5);
+- on the Cloudflare zone of the web host: no Bot Fight Mode, and a WAF rule that skips the Browser Integrity Check and Super Bot Fight for `/api/rpc` and `/api/launchpads/*/uploads*`. The client sites call them from Workers without a browser User-Agent, and a challenge or a 1010 error would break uploads and the relay's server tier (spike CF-00 saw no challenge on `/api/health` from a Worker, so this is a precaution to confirm in the acceptance run).
+
+Set in the environment file of the web service (a systemd `EnvironmentFile` readable by the service user only); `NEXT_PUBLIC_*` values are inlined at build time, so build on the VPS (or with the same values) and restart. Read at start-up by `instrumentation.ts` -> `src/server/readiness.ts`: every problem is logged by variable name (`server_not_ready`) and `GET /api/health` answers 503 `{ ok: false, code }` (`config_invalid` or `cluster_mismatch`) until fixed. Check it after every deployment.
 
 ### 2.1 Cluster and RPC
 
@@ -38,7 +46,7 @@ Set in the Vercel project (Production). Read at start-up by `instrumentation.ts`
 | `RPC_URL` | yes | Helius mainnet URL, key A. Host must not contain `devnet` or `testnet` (`payments/config.ts`, `jobs/config.ts`) | none | payments, launch checks, gating and the upload mint check fail; health 503 `config_invalid` | S |
 | `RPC_RELAY_UPSTREAM_URL` | yes (production or mainnet) | a second Helius mainnet URL, key B, https only (`rpc/config.ts`) | none (no fallback to `RPC_URL` in strict mode) | relay answers 503: client sites cannot read the chain or trade. Same key as `RPC_URL`: relay traffic spends the payment quota (startup warning) | S |
 | `RPC_RELAY_ANONYMOUS` | no | leave unset or `off` | `off` on mainnet or production, `on` otherwise | `on`: callers with no Origin and no token get the creator-claim methods and their own ceiling | |
-| `FORGE_TRUSTED_PROXY` | yes behind Cloudflare | `cloudflare` when the app runs behind the Cloudflare tunnel, listening on 127.0.0.1 only (only `cf-connecting-ip` is read); unset or `vercel` behind Vercel (`server/chat/client-ip.ts`) | `vercel` | unset behind Cloudflare: any client picks its own address through `x-vercel-forwarded-for` or `x-real-ip` and escapes every per-IP limit; any value other than `vercel` reads as `cloudflare` (fails closed) | |
+| `FORGE_TRUSTED_PROXY` | yes (production) | `cloudflare`: the app runs behind the Cloudflare tunnel, listening on 127.0.0.1 only, and only `cf-connecting-ip` is read; `vercel` only for a deployment behind Vercel, until CF-15 (`server/chat/client-ip.ts`) | `vercel` when unset | unset or empty in production: health 503 `config_invalid` (`readiness.ts`). Wrongly `vercel` behind Cloudflare: any client picks its own address through `x-vercel-forwarded-for` or `x-real-ip` and escapes every per-IP limit. Any value other than `vercel` reads as `cloudflare` (a typo fails closed: unknown clients share one bucket) | |
 | `RPC_RELAY_TOKEN_SECRET` | cond | yes on mainnet: at least 32 bytes, the same value as the builder's | unset (server-token tier off) | too short: health 503; different from the builder's: tokens of client sites are refused (uploads and `/api/coins` of the sites break) | S |
 
 ### 2.2 Supabase and sign-in
@@ -96,7 +104,7 @@ Coin uploads are not part of readiness: with a bad R2 block they answer 503 `NOT
 | `CLIENTS_DOMAIN` | cond | yes on mainnet: the clients domain, same as the builder's (a domain separate from FORGE's, a zone of the Cloudflare account of the sites); a bare lowercase domain, never under `workers.dev` or `vercel.app`, no `xn--` label (`server/site-hosts.ts`) | none | invalid: health 503 `config_invalid`. Unset: no `https://<slug>.<domain>` origin in the relay and no such `external_url` fallback; a recorded `site_host` on it is not trusted. Uploads accept the exact recorded `site_host` only, never a host derived from the slug | |
 | `CF_WORKERS_SUBDOMAIN` | cond | the `workers.dev` subdomain of the Cloudflare account of the client sites, same value as the builder's (one DNS label, e.g. `forgesites`). Required while sites live on `workers.dev` (devnet) and for previews (`pv-*` Workers are always on `workers.dev`) | none | invalid: health 503. Unset: no `workers.dev` host is trusted: the relay refuses every `lp-<slug>.<sub>.workers.dev` site and every `pv-*` preview, uploads from them get 403 `HOST_MISMATCH`. Exactly `lp-<slug>.<sub>.workers.dev` is trusted for the launchpad `<slug>`, never another slug or subdomain. Production (or mainnet) with neither it nor `CLIENTS_DOMAIN` (and no Vercel trust): health 503 | |
 | `FORGE_TRUST_VERCEL_HOSTS` | no | leave unset (mainnet default `off`); `on` or `off`. Devnet transition only: also trust the `*.vercel.app` hosts recorded before the move to Cloudflare and Vercel previews; set `off` once the devnet acceptance run is green, removed with migration 0019 (CF-15) | `on` on devnet, `off` on mainnet-beta | `on` with `SOLANA_CLUSTER=mainnet-beta`, or any value but `on`/`off`: health 503 `config_invalid` and the relay and launchpad routes refuse to run | |
-| `FORGE_INTERNAL_CRON_SECRET` | cond | yes if the upload sweep runs (it should): at least 32 bytes, sent as `Authorization: Bearer` by an external scheduler. | unset (route answers 503) | wrong: 401; unset: abandoned uploads in `pending/` are never swept | S |
+| `FORGE_INTERNAL_CRON_SECRET` | cond | yes if the upload sweep runs (it should): at least 32 bytes, sent as `Authorization: Bearer` by a systemd timer on the web VPS (`curl -X POST` on `/api/internal/uploads/sweep` every 15 minutes; the route only answers POST). | unset (route answers 503) | wrong: 401; unset: abandoned uploads in `pending/` are never swept | S |
 
 ### 2.6 Relay rate-limit overrides (tuning, all optional, `src/server/rpc/config.ts`)
 
@@ -114,7 +122,7 @@ Calls of the client sites' Workers (relay server tier, coin uploads) are keyed o
 
 ## 3. apps/builder (VPS 1)
 
-Validated at start-up (`src/index.ts`, `worker/config.ts`, `sandbox/config.ts`, `github.ts`, `vercel.ts`): the process refuses to start and names the variables. Order: environment, FORGE addresses, public variables of client projects, sandbox timeouts, sandbox config, signer cluster check (retried 2, 4, 8, 16 s, then exit), cleanup, gateway, worker.
+Validated at start-up (`src/index.ts`, `worker/config.ts`, `sandbox/config.ts`, `github.ts`, `site-env.ts`, `cloudflare/client.ts` and `cloudflare/startup.ts` with Cloudflare hosting, `vercel.ts` with Vercel hosting until CF-15): the process refuses to start and names the variables. Order: environment, FORGE addresses, public variables of client projects, sandbox timeouts, sandbox config, signer cluster check (retried 2, 4, 8, 16 s, then exit), Cloudflare account check (Cloudflare hosting), cleanup, gateway, worker.
 
 ### 3.1 Cluster, database, worker
 
@@ -162,7 +170,7 @@ Validated at start-up (`src/index.ts`, `worker/config.ts`, `sandbox/config.ts`, 
 | `FORGE_SANDBOX_BUILD_TIMEOUT_MINUTES` | no | 1 to 60 | 15 | same | |
 | `FORGE_SANDBOX_STEP_MEMORY_MB` | no | 2048 to 8192 | 4096 | OOM or a starved host | |
 
-### 3.4 GitHub App, Vercel
+### 3.4 GitHub App, Cloudflare (client sites), Vercel
 
 | Variable | Req. | Mainnet value / how to obtain | Default | If wrong | Secret |
 |---|---|---|---|---|---|
@@ -172,14 +180,32 @@ Validated at start-up (`src/index.ts`, `worker/config.ts`, `sandbox/config.ts`, 
 | `GITHUB_APP_PRIVATE_KEY` | cond | inline PEM (`\n` escapes accepted), used only without the path | none | same | S |
 | `GITHUB_TEMPLATE_REPO` | no | template repository in the org | `launchpad-template` | repo creation fails | |
 | `GITHUB_REPO_DENYLIST` | no | extra repository names the builder must never touch (the FORGE monorepo is always refused) | empty | | |
-| `VERCEL_TOKEN` | yes | token of the Vercel team (10 characters or more) | none | start-up fails | S |
-| `VERCEL_TEAM_ID` | cond | `team_...`; one of id or slug when projects live in a team | none | projects created in the wrong scope | |
-| `VERCEL_TEAM` | cond | team slug, used when no id | none | same | |
-| `CLIENTS_DOMAIN` | yes | clients domain (`<slug>.<domain>`), same as web's | none | start-up fails; sites served at the recorded `*.vercel.app` host only | |
+| `BUILDER_SITE_HOSTING` | yes (set it) | `cloudflare`. Where previews, releases, sleep, the cut and the preview sweep run | `vercel` (until CF-15, which removes the variable and the Vercel code) | `vercel` on mainnet: sites on Vercel, never take Vercel Pro (D37); any other value: start-up fails | |
+| `FORGE_CF_API_TOKEN` | cond | `BUILDER_SITE_HOSTING=cloudflare`: API token of the client-sites account, created by the operator, permissions below; 30 to 200 characters of `[A-Za-z0-9_-]` | none | start-up fails (invalid) or the account check fails (token not active). Never named `CLOUDFLARE_API_TOKEN` | S |
+| `FORGE_CF_ACCOUNT_ID` | cond | Cloudflare account id, 32 hex characters, of the account dedicated to the client sites | none | start-up fails | |
+| `CF_WORKERS_SUBDOMAIN` | cond | the `workers.dev` subdomain of that account (one DNS label, no `xn--`; devnet sites live at `lp-<slug>.<this>.workers.dev` and every preview at `pv-<slug>-<random>.<this>.workers.dev`, also on mainnet). Same value as the web's | none | start-up fails when invalid or when the account's subdomain differs (the account is read at start-up). Different from the web's: the relay refuses every site and preview | |
+| `CF_CLIENTS_ZONE_ID` | no | zone id (32 hex characters) of `CLIENTS_DOMAIN` on the same account. Set on mainnet: sites are then served at `<slug>.<CLIENTS_DOMAIN>` through Workers custom domains and `workers.dev` is turned off on each production Worker. Unset: sites stay on `workers.dev` | unset | start-up fails when the zone is not `CLIENTS_DOMAIN`, belongs to another account, or `CLIENTS_DOMAIN` is missing | |
+| `CF_WORKERS_PLAN` | no | `paid` on mainnet (Workers Paid, 5 $/month, required before mainnet); `free` or `paid` also sets the asset limits per version (20 000 or 100 000 files) | `free` | `free` on a Paid account only lowers the asset limit; `paid` on a Free account: uploads refused by Cloudflare past its real limits | |
+| `CF_COMPATIBILITY_DATE` | no | `YYYY-MM-DD` compatibility date of every site Worker version; leave unset unless a platform change requires it | `2026-10-01` | start-up fails (invalid). Changing it changes the runtime of every site at its next version | |
+| `VERCEL_TOKEN` | cond | Vercel hosting only (until CF-15): token of the Vercel team (10 characters or more). Not needed with `BUILDER_SITE_HOSTING=cloudflare` | none | start-up fails with Vercel hosting | S |
+| `VERCEL_TEAM_ID` | cond | Vercel hosting only: `team_...`; one of id or slug when projects live in a team | none | projects created in the wrong scope | |
+| `VERCEL_TEAM` | cond | Vercel hosting only: team slug, used when no id | none | same | |
+| `CLIENTS_DOMAIN` | yes | clients domain (`<slug>.<domain>`), a domain separate from FORGE's and neutral, same as the web's; the zone of this domain is in the client-sites Cloudflare account, `CF_CLIENTS_ZONE_ID` points at it. The builder's schema requires a value (4 characters or more) whatever the hosting; with Cloudflare hosting it must also be a valid clients domain (bare lowercase domain, never under `workers.dev` or `vercel.app`, no `xn--` label), and it is only used for hosts when `CF_CLIENTS_ZONE_ID` is set | none | start-up fails; sites served at the `workers.dev` host only (or the recorded `*.vercel.app` host on Vercel hosting) | |
 
-### 3.5 Public values copied into client projects (D21: public values only)
+**Cloudflare token of the builder** (created by the operator, never by an agent; `apps/builder/.env.example`):
 
-The builder never forwards `RPC_URL`, `JUPITER_API_KEY`, `R2_*` write keys or `RPC_RELAY_TOKEN_SECRET`; `vercel.ts` refuses them (`PROJECT_ENV_FORBIDDEN`). A twin given explicitly must equal its source or the variable is dropped and start-up fails.
+- permissions: on the account, **Workers Scripts: Edit**; with a zone (mainnet), on the `CLIENTS_DOMAIN` zone only, **Workers Routes: Edit**, **DNS: Edit** and **SSL: Read**. The start-up zone check reads the zone (`GET /zones/{id}`), which needs the zone read permission: confirm the token passes the check before relying on it;
+- **client IP address filtering**: the builder VPS only;
+- rotation every quarter; a leaked token rewrites every client site, so keep the account dedicated to the sites (no FORGE service in it) and never widen the token. It never needs `SSL: Edit`: the certificate purge of OPERATIONS.md is done by an operator;
+- it is the only Cloudflare credential of the builder, set only in the builder's environment: it must never be set in a sandbox, on the web or on the signer.
+
+**Workers plan.** The free plan accepts every size FORGE produces (64 MiB uncompressed on both plans) and was enough to run the whole chain in tests, but it caps CPU at 10 ms per request and 100 000 Worker requests a day for the whole account: the two API routes of each site need Workers Paid (30 s CPU by default, 10 million requests and 30 million CPU-ms a month included, 5 $/month per account, 500 Workers per account against 100). **Workers Paid is required before mainnet**; take it at the start of the devnet acceptance run. Static pages and assets do not count as Worker requests.
+
+**Zone `CLIENTS_DOMAIN`** (settings that rewrite HTML or inject scripts would be blocked by the CSP or break the pages): turn off Email Obfuscation, Rocket Loader, automatic Web Analytics (RUM) and Automatic HTTPS Rewrites; turn on Always Use HTTPS and set the minimum TLS version to 1.2; never turn on Cache Everything; create no wildcard `*` DNS record (it would conflict with the custom domains, which Cloudflare creates one by one); one zone holds at most 100 custom domains (plan a second zone, or Workers routes, before the hundredth site). Removing a site leaves its certificate behind: OPERATIONS.md, "Custom-domain certificate left behind".
+
+### 3.5 Public values copied into client sites (D21: public values only)
+
+The builder never forwards `RPC_URL`, `JUPITER_API_KEY`, `R2_*` write keys or `RPC_RELAY_TOKEN_SECRET`; `site-env.ts` refuses them (`PROJECT_ENV_FORBIDDEN`), for Worker bindings as for Vercel variables. A twin given explicitly must equal its source or the variable is dropped and start-up fails.
 
 | Variable | Req. | Mainnet value / how to obtain | Default | If wrong | Secret |
 |---|---|---|---|---|---|
@@ -204,9 +230,9 @@ The builder never forwards `RPC_URL`, `JUPITER_API_KEY`, `R2_*` write keys or `R
 | `SIGNER_URL` | yes | `http://<signer private address>:8787`. The signer speaks plain http: use the private network between the two VPS | none | start-up fails (unreachable after 5 tries) | |
 | `SIGNER_HMAC_SECRET` | yes | at least 32 bytes, the same value as the signer's | none | start-up fails on a rejected request | S |
 | `SIGNER_TIMEOUT_MS` | no | 5000 to 600000 | 120000 | the configs route waits for confirmations; too low: false failures | |
-| `BUILDER_SLEEP_ENABLED` | no | `true` | `true` | | |
+| `BUILDER_SLEEP_ENABLED` | no | `true`. On Cloudflare each sleep or wake-up packages the site in the sandbox (one build slot, shared with the jobs, so size `BUILDER_CONCURRENCY` for both) | `true` | | |
 | `BUILDER_SLEEP_INTERVAL_HOURS` | no | 1 to 168 | 24 | | |
-| `BUILDER_DISABLED_SWEEP_MINUTES` | no | 1 to 1440 | 15 | disabled sites stay up longer | |
+| `BUILDER_DISABLED_SWEEP_MINUTES` | no | 1 to 1440; on Cloudflare the cut of disabled sites runs on its own timer, whether sleep is enabled or not, and also while `deploys_paused` is set | 15 | disabled sites stay up longer | |
 
 
 ## 4. Signer (VPS 2)
@@ -358,9 +384,9 @@ A refused buyback configuration ("refused" below) disables the buyback alone, wi
 | `BUYBACK_REQUEST_INTERVAL_MS` | no | keep | 1100 | | |
 | `BUYBACK_REQUEST_TIMEOUT_MS` | no | keep | 15000 | | |
 
-## 5. Client sites (built from `apps/launchpad-template`, hosted on Vercel)
+## 5. Client sites (built from `apps/launchpad-template`, hosted on Cloudflare Workers)
 
-Nothing is set by hand: the builder injects these into each client Vercel project (`apps/builder/src/vercel.ts`, `PROJECT_ENV_ALLOWLIST`). The site holds no secret except its own relay token.
+Nothing is set by hand: the builder passes these to each client site (`apps/builder/src/site-env.ts`, `PROJECT_ENV_ALLOWLIST`). On Cloudflare they reach a site twice: in `.env.production`, written by the builder in the packaging folder for the static export (public values only, never the relay token, removed after the export), and as bindings of each Worker version (`plain_text`, the relay token as `secret_text`). Until CF-15 on Vercel they are the variables of the client's Vercel project. The site holds no secret except its own relay token.
 
 | Variable | Source | Public | Note |
 |---|---|---|---|
@@ -374,7 +400,6 @@ Nothing is set by hand: the builder injects these into each client Vercel projec
 | `POOL_CONFIG_KEY`, `NEXT_PUBLIC_POOL_CONFIG_KEY` | builder, per launchpad | yes | the launchpad's config keys (comma separated, 20 at most) |
 | `FORGE_RPC_RELAY_TOKEN` | builder, derived per slug from `RPC_RELAY_TOKEN_SECRET` | **S** (`sensitive`, server only) | grants only that site's relay/upload quota |
 | `NEXT_PUBLIC_FORGE_API_URL` | not injected | yes | optional; default is the origin of the relay URL, which must therefore be the FORGE web host |
-| `NEXT_PUBLIC_VERCEL_BRANCH_URL` | set by Vercel | yes | used by the token icon |
 
 Forbidden in a client project and refused by the builder: `RPC_URL`, `JUPITER_API_KEY`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ACCOUNT_ID`, `R2_BUCKET`, `GITHUB_PACKAGES_TOKEN`, `NODE_AUTH_TOKEN`, `NPM_TOKEN`, `RPC_RELAY_TOKEN_SECRET`.
 
@@ -390,7 +415,7 @@ Forbidden in a client project and refused by the builder: `RPC_URL`, `JUPITER_AP
 
 | # | Rule | Variables | Enforced by | If broken |
 |---|---|---|---|---|
-| 1 | One cluster everywhere | web `SOLANA_CLUSTER` = `NEXT_PUBLIC_SOLANA_CLUSTER`; builder = signer; sites inherit the builder's | web `readiness.ts` (503 `cluster_mismatch`); builder start-up calls the signer's `/v1/health`; signer genesis check; `vercel.ts` twin check | health 503, builder will not start, signer will not start |
+| 1 | One cluster everywhere | web `SOLANA_CLUSTER` = `NEXT_PUBLIC_SOLANA_CLUSTER`; builder = signer; sites inherit the builder's | web `readiness.ts` (503 `cluster_mismatch`); builder start-up calls the signer's `/v1/health`; signer genesis check; `site-env.ts` twin check | health 503, builder will not start, signer will not start |
 | 2 | Revenue wallet = platform fee wallet = signer `revenue` key | `FORGE_REVENUE_WALLET` (signer, builder, sites), `FORGE_PLATFORM_FEE_WALLET` (signer, builder, sites), keystore role `revenue`; also different from the vault and the cashbox | signer start-up (`revenueWiringProblems`, fatal on mainnet); core `swapFeeAddresses` in the sites; not compared by the builder | signer will not start, or sites refuse every swap |
 | 3 | Meteora referral = standalone WSOL account owned by the revenue wallet | `FORGE_METEORA_REFERRAL_ACCOUNT` (signer, builder, sites) | signer reads the owner at start-up; sites check the owner; nothing detects an associated account | wrong owner: refused; associated account: Jupiter claims booked as Meteora referral |
 | 4 | Jupiter referral: named, Ultra project, partner = revenue wallet | `FORGE_JUPITER_REFERRAL_ACCOUNT` (signer, builder, sites) | core claim builder (`project_mismatch`, `partner_mismatch`, `referral_account_unnamed`); signer alerts `immediate` | plugin fees lost or unclaimable |
@@ -398,14 +423,15 @@ Forbidden in a client project and refused by the builder: `RPC_URL`, `JUPITER_AP
 | 6 | Vault | `FORGE_MULTISIG_VAULT` = Squads vault PDA of `FORGE_SQUADS_MULTISIG` + `FORGE_SQUADS_VAULT_INDEX` | signer start-up (`squadsConfigFromEnv`) | buyback refused; the signer stops when it is live on mainnet |
 | 7 | HMAC builder -> signer | `SIGNER_HMAC_SECRET` identical on both, 32 bytes or more; clocks within 60 s (NTP on both VPS) | signer HMAC check; builder start-up health call | every request 401 `bad_signature` or `bad_timestamp` |
 | 8 | Relay token builder -> web | `RPC_RELAY_TOKEN_SECRET` identical on web and builder (not on the signer) | web relay and upload routes recompute the token | site server routes refused |
-| 9 | One Supabase project | `SUPABASE_URL` and service role key on web, builder, signer; anon key and JWT secret of the same project on web; migrations 0001 to 0017 applied | none at start-up | flags, jobs and payments invisible to each other |
-| 10 | Domains | web `CLIENTS_DOMAIN` = builder `CLIENTS_DOMAIN`; web `CF_WORKERS_SUBDOMAIN` = builder `CF_WORKERS_SUBDOMAIN` = the account's `workers.dev` subdomain; builder `NEXT_PUBLIC_FORGE_RPC_RELAY_URL` = the origin of web `NEXT_PUBLIC_APP_URL`; `SIGNER_COIN_METADATA_URL` = `https://<web host>/api/coin-meta/{slug}`; web `R2_PUBLIC_URL` = builder `R2_PUBLIC_URL` | origin checks in the relay; CSP; core metadata check | relay refuses sites; coin metadata unreachable (immutable on-chain) |
+| 9 | One Supabase project | `SUPABASE_URL` and service role key on web, builder, signer; anon key and JWT secret of the same project on web; migrations 0001 to 0018 applied (0018 before the web and the builder that record or trust `workers.dev` hosts) | none at start-up | flags, jobs and payments invisible to each other |
+| 10 | Domains | web `CLIENTS_DOMAIN` = builder `CLIENTS_DOMAIN` = the name of the zone `CF_CLIENTS_ZONE_ID`; web `CF_WORKERS_SUBDOMAIN` = builder `CF_WORKERS_SUBDOMAIN` = the account's `workers.dev` subdomain (the builder checks the last two at start-up); builder `NEXT_PUBLIC_FORGE_RPC_RELAY_URL` = the origin of web `NEXT_PUBLIC_APP_URL`; `SIGNER_COIN_METADATA_URL` = `https://<web host>/api/coin-meta/{slug}`; web `R2_PUBLIC_URL` = builder `R2_PUBLIC_URL` | origin checks in the relay; CSP; core metadata check | relay refuses sites; coin metadata unreachable (immutable on-chain) |
 | 11 | $FORGE | `FORGE_MINT` identical on web and signer; `FORGE_GATING_AMOUNT` on web only | none | gate and buyback point at different mints |
 | 12 | Squads limit covers a full day | spending limit amount >= `BUYBACK_DAILY_CAP_LAMPORTS` + `BUYBACK_ORDERS_PER_DAY` x `BUYBACK_ORDER_FEE_ALLOWANCE_LAMPORTS`; and `BUYBACK_DAILY_CAP_LAMPORTS` <= `BUYBACK_ORDERS_PER_DAY` x `BUYBACK_MAX_ORDER_LAMPORTS` | the day budget is cut to `fundable = bot balance above reserve + remaining allowance - orders x allowance - withdrawal fee - $FORGE account rents still to pay` (`jobs/buyback.ts` `computeBudget`); the second inequality is a start-up check | the day buys less than the cap; the rest waits |
 | 13 | Payment floors | web `SOL_USD_PRICE_MAX` vs signer `SIGNER_MIN_*_PAYMENT_LAMPORTS`: lower the floors before raising the bound, raise them only after lowering it | none | legitimate payments refused by the signer |
-| 14 | Signer reachable only from the builder host | `SIGNER_ALLOWED_IPS` = builder IP(s) exactly; firewall the port to the same address; the web and Vercel never call the signer | signer IP filter (peer address, no proxy headers) | open signer, or builder locked out |
+| 14 | Signer reachable only from the builder host | `SIGNER_ALLOWED_IPS` = builder IP(s) exactly; firewall the port to the same address; the web and the client sites never call the signer | signer IP filter (peer address, no proxy headers) | open signer, or builder locked out |
 | 15 | Separate Helius keys | web `RPC_URL` and signer `RPC_URL` (payments, claims, buyback) differ from `RPC_RELAY_UPSTREAM_URL` (public relay) | startup warning when equal | relay traffic spends the payment quota |
-| 16 | Secrets stay out of client projects | no `RPC_URL`, `JUPITER_API_KEY`, `R2_*` write keys, `RPC_RELAY_TOKEN_SECRET` in the builder's project env | `vercel.ts` allowlist and forbidden list | refused |
+| 16 | Secrets stay out of client sites | no `RPC_URL`, `JUPITER_API_KEY`, `R2_*` write keys, `RPC_RELAY_TOKEN_SECRET` in the site variables or bindings; `FORGE_CF_API_TOKEN` only in the builder's environment, never in a sandbox, the web or a site | `site-env.ts` allowlist and forbidden list; `sandbox/policy.ts` (`NEVER_IN_SANDBOX`, by name and by value) | refused |
+| 17 | Same trust of the hosts on both sides | builder `BUILDER_SITE_HOSTING=cloudflare` with web `CF_WORKERS_SUBDOMAIN` (and `CLIENTS_DOMAIN` with a zone); `FORGE_TRUST_VERCEL_HOSTS` unset or `off` on mainnet | web `site-hosts.ts` (`on` refused on mainnet-beta, readiness 503); database CHECK of 0018 | sites on a host the web does not trust: relay and uploads refused (`HOST_MISMATCH`) |
 
 Arithmetic for rule 12 with the go-live values and the default allowance: per order, allowance = buy priority cap 100000 + return priority cap 100000 (100000 CU at the signer's 1000000 micro-lamports per CU) + network fees 10000 = 210000; 10 x 210000 = 2100000; plus the withdrawal fee withdrawn with the day's funding, 5000 + 200000 (200000 CU at the same price cap) = 205000. The spending limit must be at least 5000000000 + 2100000 + 205000 = 5002305000 lamports (5.002305 SOL). Round up a little, not much: the limit is the most the bot can ever pull per day. The first live day also withdraws the rent of the bot's and the vault's $FORGE accounts, which its first buy and first return create (2039280 lamports each for an SPL Token mint, 2074080 for a Token-2022 mint without account extensions): with a limit of exactly 5002305000 that day buys about 0.004 SOL less than the cap and the rest waits for the next day (5006383560 lamports would cover them for an SPL Token mint).
 
@@ -440,7 +466,7 @@ Two layers per money flow, so one mistake never moves money: the **flag** in the
 | Fee conversion (cashbox, payer) | `convert_paused` | none | `FORGE_CONVERT_LIVE=false` | `true` and not live | no swaps (dry runs included); also stops the revenue job's swaps |
 | Revenue wallet job | `revenue_paused` | `SIGNER_REVENUE_PAUSED` | `SIGNER_REVENUE_DRY_RUN=true` | `true` and dry run | no unwrap, swap or forward |
 | Buyback | `buyback_paused` | `BUYBACK_PAUSED` | `FORGE_BUYBACK_LIVE=false`, `BUYBACK_DAILY_CAP_LAMPORTS=0`, no `FORGE_MINT`, no Squads variables | `true`; simulation | no withdrawal, no order |
-| One launchpad | `launchpads.status = 'disabled'` | | | per site | maintenance page and Vercel project paused |
+| One launchpad | `launchpads.status = 'disabled'` | | | per site | the builder deploys the FORGE maintenance version (503) on `lp-<slug>`, turns native previews off and deletes the preview Workers, within 15 minutes and also under `deploys_paused` (Vercel project paused instead, until CF-15). Re-enable: status back to `live`, then `--reenable <slug>` (OPERATIONS.md) |
 
 The signer's switches fail closed: a missing row or an unreadable table pauses the job with a high alert (`<job>_paused_flag_missing`). The watcher has no switch: it only reads and alerts.
 
@@ -481,7 +507,8 @@ fp()  { printf %s "${!1}" | sha256sum | cut -c1-12; }      # fingerprint to comp
 **A. Code and database**
 - [ ] The three services run the same commit as the one tested: `git rev-parse HEAD` on each host; CI green (`pnpm install --frozen-lockfile && pnpm typecheck && pnpm test`).
 - [ ] No env file is tracked: `git ls-files | grep -E '(^|/)\.env' | grep -v '\.example$'` prints nothing.
-- [ ] Migrations 0001 to 0017 are applied: `select key from flags order by key;` returns the 9 keys of section 8.
+- [ ] Migrations 0001 to 0018 are applied: `select key from flags order by key;` returns the 9 keys of section 8.
+- [ ] Migration 0018 is applied: `select pg_get_constraintdef(oid) from pg_constraint where conname = 'launchpads_site_host_check';` mentions `workers`.
 - [ ] Migration 0017 is applied: `select 1 from information_schema.columns where table_name = 'upload_tickets' and column_name = 'coin_twitter';` returns one row.
 - [ ] Deploy order for the coin X link: migration 0017, then apps/web, then client sites built from the new template. A ticket with a link fails before 0017 (unknown column); an older apps/web refuses `coin.twitter` (strict body). Coins without a link work in any order.
 - [ ] Each env file has no unknown name and no missing name: `comm -13 <(grep -oE '^[A-Z][A-Z0-9_]*' .env.example | sort -u) <(grep -oE '^[A-Z][A-Z0-9_]*' .env | sort -u)` lists names; compare with sections 2 to 4.
@@ -539,6 +566,8 @@ fp()  { printf %s "${!1}" | sha256sum | cut -c1-12; }      # fingerprint to comp
 - [ ] `SIGNER_ALLOWED_IPS` is exactly the builder's address as the signer sees it, no CIDR; `NODE_ENV=production`; the service unit sets `LimitCORE=0`.
 - [ ] Gateway: `FORGE_GATEWAY_HOST` is the docker0 address (or loopback on Docker Desktop), not `0.0.0.0`: `ss -ltn | grep :8787` on the builder host shows that address only.
 - [ ] Clocks: `timedatectl show -p NTPSynchronized` is `yes` on the builder and the signer host (60-second HMAC window).
+- [ ] Web VPS: `ss -ltn | grep :3000` shows `127.0.0.1:3000` only; `curl -m5 http://<web VPS address>:3000/` from another host times out; the firewall allows nothing inbound but SSH; `cloudflared` runs as a service with a named tunnel; the web VPS is not the builder's.
+- [ ] Client address: `FORGE_TRUSTED_PROXY=cloudflare` is set, and requests that carry a forged `x-vercel-forwarded-for: <random address>` header still reach the per-IP limit of the design chat at the same count as requests without it (the forged header must not move you to another bucket).
 
 **F. Safe initial state** (section 8)
 - [ ] The 9 flags are `true`; `SIGNER_CASHBOX_DRY_RUN`, `SIGNER_REVENUE_DRY_RUN` are `true` or unset; `FORGE_CONVERT_LIVE` and `FORGE_BUYBACK_LIVE` are `false` or unset; `FORGE_MINT`, `FORGE_SQUADS_*`, `BUYBACK_REVENUE_SINCE` are unset; `BUYBACK_DAILY_CAP_LAMPORTS` is `0` or unset; `FORGE_BETA_MODE=on` with the team wallets.
@@ -546,6 +575,20 @@ fp()  { printf %s "${!1}" | sha256sum | cut -c1-12; }      # fingerprint to comp
 
 **G. After the first boot**
 - [ ] `curl -s -o /dev/null -w '%{http_code}\n' https://<web host>/api/health` is `200` (else the web log names the variables: `server_not_ready`, scope `readiness`).
-- [ ] Builder log has `signer cluster checked` and `gateway listening`; signer log has `signer started` with the job list and `buyback job wired` with `mode: simulation`.
+- [ ] Builder log has `signer cluster checked`, `cloudflare account checked` (Cloudflare hosting: token kind, subdomain, zone name and status, plan) and `gateway listening`; signer log has `signer started` with the job list and `buyback job wired` with `mode: simulation`.
 - [ ] A Telegram test alert reaches the team group (stop and start the signer, or trigger a low-balance alert).
 - [ ] Coin metadata route answers: `curl -s https://<web host>/api/coin-meta/<slug>` for an existing slug, and the URL template in `SIGNER_COIN_METADATA_URL` has the same host.
+
+## 10. Switchover of the client sites from Vercel to Cloudflare (devnet) and before mainnet
+
+Client sites have no real customers on Vercel (only devnet tests), so the builder has no run-time double hosting: `BUILDER_SITE_HOSTING` picks one for the whole process, and the fallback is to deploy the previous builder tag. The web and the database accept both forms of site host during the transition. Order, devnet:
+
+1. Create the Cloudflare account dedicated to the sites (FORGE address, Workers Free or Paid), rename its `workers.dev` subdomain to a neutral label **before the first deployment** (it appears in every devnet site URL), create the token (section 3.4) and note the account id. Take Workers Paid at the start of the acceptance run.
+2. `signups_paused = true`; wait until no job is between `building` and `live`. Then `deploys_paused = true`.
+3. Apply migration 0018. Deploy `apps/web` with `CF_WORKERS_SUBDOMAIN`, `FORGE_TRUSTED_PROXY=cloudflare` and `FORGE_TRUST_VERCEL_HOSTS=on`.
+4. Purge the Vercel test sites: for each test launchpad on Vercel set `site_host = null`, wait 2 minutes (the relay's directory cache), then delete its Vercel project and previews. These sites are tests: they can also be set `disabled`. Re-releasing one on Cloudflare (a new job, or `--reenable` after a cut) records its new host.
+5. Publish the new template (`prepare-template-repo`) and deploy the builder with `BUILDER_SITE_HOSTING=cloudflare` and the `FORGE_CF_*`, `CF_*` variables. Check the `cloudflare account checked` log line.
+6. `deploys_paused = false`, then `signups_paused = false`; run the devnet acceptance run (previews, approval, release with `site_host` recorded at once, edit, sleep and wake-up, cut also under `deploys_paused`, `--reenable`, preview and header probes).
+7. When it is green: `FORGE_TRUST_VERCEL_HOSTS=off` on the web.
+
+Before mainnet (CF-15): remove all Vercel code (`vercel.ts`, `BUILDER_SITE_HOSTING`, `VERCEL_*`, `FORGE_TRUST_VERCEL_HOSTS`, `isVercelAppHost`) and apply migration 0019 (check first that no `site_host` ends in `.vercel.app`, then drop that branch of the CHECK and the column `launchpads.vercel_project_id`). On mainnet: `CF_WORKERS_PLAN=paid`, Workers Paid active, `CLIENTS_DOMAIN` bought on Cloudflare with its zone in the sites account and `CF_CLIENTS_ZONE_ID` set (zone settings in section 3.4).
