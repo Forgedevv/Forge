@@ -5,6 +5,7 @@ import {
   siteRateLimitProblem,
   type SiteRateLimit,
 } from '@forge/shared';
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import {
   createHttpClient,
@@ -503,6 +504,50 @@ function toBytes(content: string | Uint8Array): Uint8Array<ArrayBuffer> {
   return typeof content === 'string' ? new TextEncoder().encode(content) : new Uint8Array(content);
 }
 
+/**
+ * The multipart body of one assets bucket (`?base64=true`: each part is the base64 of one file,
+ * named by its hash), written straight into one buffer of the exact size: no `FormData`, no
+ * intermediate copy of the whole bucket (only one file's base64 text at a time). Same encoding
+ * as a form of `File` parts (`name` and `filename` = the hash, the part's content type).
+ */
+export function encodeAssetBucket(
+  parts: ReadonlyArray<{ hash: string; content: Uint8Array; contentType: string }>,
+  boundary: string,
+): { data: Uint8Array<ArrayBuffer>; contentType: string } {
+  if (!/^[A-Za-z0-9-]{16,70}$/.test(boundary)) {
+    throw cfError('invalid_input', 'invalid multipart boundary');
+  }
+  const CRLF = '\r\n';
+  const heads = parts.map((part) => {
+    if (!ASSET_HASH_RE.test(part.hash) || /[\r\n"]/.test(part.contentType)) {
+      throw cfError('invalid_input', 'invalid asset part');
+    }
+    return Buffer.from(
+      `--${boundary}${CRLF}` +
+        `Content-Disposition: form-data; name="${part.hash}"; filename="${part.hash}"${CRLF}` +
+        `Content-Type: ${part.contentType}${CRLF}${CRLF}`,
+      'latin1',
+    );
+  });
+  const tail = Buffer.from(`--${boundary}--${CRLF}`, 'latin1');
+  let size = tail.byteLength;
+  parts.forEach((part, i) => {
+    size += heads[i]!.byteLength + 4 * Math.ceil(part.content.byteLength / 3) + CRLF.length;
+  });
+  const data = new Uint8Array(new ArrayBuffer(size));
+  const out = Buffer.from(data.buffer, 0, size);
+  let at = 0;
+  parts.forEach((part, i) => {
+    at += heads[i]!.copy(out, at);
+    const view = Buffer.from(part.content.buffer, part.content.byteOffset, part.content.byteLength);
+    at += out.write(view.toString('base64'), at, 'latin1');
+    at += out.write(CRLF, at, 'latin1');
+  });
+  at += tail.copy(out, at);
+  if (at !== size) throw cfError('unexpected', 'cannot encode an assets bucket');
+  return { data, contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
 /** Serializes a multipart form into bytes (replayed as they are on a retry). */
 async function multipart(
   form: FormData,
@@ -851,19 +896,17 @@ export function createCloudflareClient(opts: CloudflareClientOptions): Cloudflar
       throw cfError('invalid_input', 'invalid assets session token');
     }
     if (parts.length === 0) throw cfError('invalid_input', 'empty assets bucket');
-    const form = new FormData();
     for (const part of parts) {
       if (!ASSET_HASH_RE.test(part.hash)) {
         throw cfError('invalid_input', 'invalid asset hash');
       }
-      const base64 = Buffer.from(part.content).toString('base64');
-      form.append(part.hash, new File([base64], part.hash, { type: part.contentType }));
     }
     const res = await call({
       method: 'POST',
       path: `${accountPath}/workers/assets/upload`,
       query: { base64: true },
-      rawBody: await multipart(form),
+      // One buffer for the bucket, replayed as it is on a retry.
+      rawBody: encodeAssetBucket(parts, `forge-assets-${randomBytes(12).toString('hex')}`),
       sessionJwt,
       // Content-addressed: uploading the same bytes again is harmless.
       idempotent: true,

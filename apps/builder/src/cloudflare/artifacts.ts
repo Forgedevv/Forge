@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, open, readdir, realpath } from 'node:fs/promises';
+import { lstat, open, opendir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { ASSET_LIMITS, assetPathProblem, type AssetFile } from './assets.js';
 import { WORKER_LIMITS } from './client.js';
@@ -16,7 +16,10 @@ import type { WorkerModule } from './maintenance.js';
  * export runs the site's code): it is untrusted input. Only these two folders are read, entry by
  * entry with `lstat` and `O_NOFOLLOW` (a symlink is refused, never followed), each folder must be
  * a real directory strictly inside the packaging folder, names must be safe asset paths, and
- * counts and sizes are capped before anything is read. Refused, whatever their place in `out/`: a
+ * counts and sizes are capped before anything is read. Directories are read as a stream
+ * (`opendir`, one entry at a time, never a whole listing in memory) and the walk stops at the
+ * first limit: every entry counts (folders included, `maxEntries`), and the bytes kept in memory
+ * never pass `maxTotalBytes` (32 MiB: the real export is about 2.5 MB). Refused, whatever their place in `out/`: a
  * symlink, a special file, a hidden file or folder, a name Cloudflare or Pages reads as
  * configuration (`_headers`, `_redirects`, `_routes.json`, `_worker.js`, `.assetsignore`), and an
  * `api` entry at the top (the `/api/*` routes belong to the FORGE Worker). The Worker folder must
@@ -34,6 +37,8 @@ export interface ArtifactLimits {
   /** Bytes of the Worker module (FORGE hygiene cap, below Cloudflare's 64 MiB). */
   maxWorkerBytes: number;
   maxFiles: number;
+  /** Entries of the static export read at most, folders included (a flood of empty folders). */
+  maxEntries: number;
   maxFileBytes: number;
   maxTotalBytes: number;
   maxDepth: number;
@@ -44,9 +49,11 @@ const MIB = 1024 * 1024;
 export const ARTIFACT_LIMITS: Readonly<ArtifactLimits> = {
   maxWorkerBytes: WORKER_LIMITS.maxBytes,
   maxFiles: ASSET_LIMITS.free.maxFiles,
+  maxEntries: 2 * ASSET_LIMITS.free.maxFiles,
   maxFileBytes: ASSET_LIMITS.free.maxFileBytes,
-  // The real export is about 2.5 MB: a generous cap that still keeps the host's memory safe.
-  maxTotalBytes: 256 * MIB,
+  // The real export is about 2.5 MB: the whole export is held in memory until it is uploaded, so
+  // the cap keeps the host safe (and several packagings at once) while leaving ten times room.
+  maxTotalBytes: 32 * MIB,
   maxDepth: 24,
 };
 
@@ -118,7 +125,12 @@ export async function readWorkerArtifact(
 ): Promise<WorkerArtifact> {
   const max = { ...ARTIFACT_LIMITS, ...limits };
   const dir = await realDirInside(projectDir, WORKER_OUT_DIR);
-  const entries = await readdir(dir);
+  // Streamed: a folder flooded with entries is refused at the second one.
+  const entries: string[] = [];
+  for await (const entry of await opendir(dir)) {
+    entries.push(entry.name);
+    if (entries.length > 1) break;
+  }
   if (entries.length !== 1 || entries[0] !== WORKER_FILE) {
     throw new SiteArtifactError(`${WORKER_OUT_DIR}/ must hold ${WORKER_FILE} and nothing else`);
   }
@@ -168,11 +180,19 @@ export async function readPagesArtifact(
   const root = await realDirInside(projectDir, PAGES_OUT_DIR);
   const assets: AssetFile[] = [];
   let bytes = 0;
+  let entries = 0;
 
   async function walk(abs: string, rel: string, depth: number): Promise<void> {
     if (depth > max.maxDepth) throw new SiteArtifactError('the static export is nested too deeply');
-    const names = (await readdir(abs)).sort();
-    for (const name of names) {
+    // One entry at a time (closed on a throw): no listing is ever held whole.
+    for await (const entry of await opendir(abs)) {
+      const name = entry.name;
+      entries += 1;
+      if (entries > max.maxEntries) {
+        throw new SiteArtifactError(
+          `the static export holds more than ${max.maxEntries} entries (files and folders)`,
+        );
+      }
       if (depth === 0) {
         const problem = topLevelProblem(name);
         if (problem !== undefined) throw new SiteArtifactError(problem);

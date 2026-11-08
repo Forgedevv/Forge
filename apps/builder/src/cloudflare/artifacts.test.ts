@@ -4,7 +4,12 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { readPagesArtifact, readWorkerArtifact, SiteArtifactError } from './artifacts.js';
+import {
+  ARTIFACT_LIMITS,
+  readPagesArtifact,
+  readWorkerArtifact,
+  SiteArtifactError,
+} from './artifacts.js';
 
 let root: string;
 beforeEach(async () => {
@@ -65,6 +70,12 @@ describe('readWorkerArtifact', () => {
       /above the 1024-byte cap/,
     );
     await put('.forge-worker/worker.js.map', '{}');
+    expect(await problem(readWorkerArtifact(root))).toMatch(/worker\.js and nothing else/);
+  });
+
+  it('refuses a Worker folder flooded with entries at the second one', async () => {
+    await put('.forge-worker/worker.js', 'export default {};');
+    for (let i = 0; i < 50; i++) await put(`.forge-worker/extra-${i}.js`, 'x');
     expect(await problem(readWorkerArtifact(root))).toMatch(/worker\.js and nothing else/);
   });
 
@@ -146,6 +157,25 @@ describe('readPagesArtifact', () => {
       /export is too large/,
     );
     expect(await problem(readPagesArtifact(root, { maxDepth: 2 }))).toMatch(/nested too deeply/);
+  });
+
+  it('counts every entry, folders included, and stops at the first one over the cap', async () => {
+    await exportFiles();
+    for (let i = 0; i < 30; i++) await mkdir(path.join(root, 'out', `empty-${i}`));
+    // 7 files and their folders fit in 20 entries; 30 more empty folders do not.
+    expect(await problem(readPagesArtifact(root, { maxEntries: 20 }))).toMatch(
+      /more than 20 entries \(files and folders\)/,
+    );
+    expect((await readPagesArtifact(root, { maxEntries: 100 })).assets).toHaveLength(7);
+  });
+
+  it('keeps at most 32 MiB of export in memory by default', async () => {
+    expect(ARTIFACT_LIMITS.maxTotalBytes).toBe(32 * 1024 * 1024);
+    expect(ARTIFACT_LIMITS.maxEntries).toBeGreaterThanOrEqual(ARTIFACT_LIMITS.maxFiles);
+    await exportFiles();
+    await put('out/big-1.bin', Buffer.alloc(20 * 1024 * 1024));
+    await put('out/big-2.bin', Buffer.alloc(20 * 1024 * 1024));
+    expect(await problem(readPagesArtifact(root))).toMatch(/export is too large/);
   });
 
   it('refuses an export without index.html, and a missing out/', async () => {

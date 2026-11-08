@@ -9,6 +9,7 @@ import {
   ASSETS_BINDING,
   cloudflareSettingsFromEnv,
   createCloudflareClient,
+  encodeAssetBucket,
   FORGE_USER_AGENT,
   isCloudflareError,
   SITE_BUNDLE_TOO_LARGE,
@@ -690,6 +691,73 @@ describe('assets', () => {
       expect(Buffer.from(await part.text(), 'base64').equals(Buffer.from(file.content))).toBe(true);
       expect(part.type).toMatch(file.path.endsWith('.svg') ? /^image\/svg\+xml/ : /^text\/html/);
     }
+  });
+
+  it('encodes a bucket into one buffer of the exact size, parsed like a form of File parts', async () => {
+    const backing = Buffer.from([9, 9, 9, 0, 255, 1, 2, 3, 4, 5, 6, 7, 8]);
+    const contents = [
+      new Uint8Array(0),
+      new Uint8Array([1]),
+      new Uint8Array([1, 2]),
+      new Uint8Array([0, 255, 128]),
+      // A view into a larger buffer: only its own bytes are sent.
+      new Uint8Array(backing.buffer, backing.byteOffset + 3, 7),
+      new TextEncoder().encode('<p>café</p>'),
+    ];
+    const parts = contents.map((content, i) => ({
+      hash: `${'a'.repeat(31)}${i}`,
+      content,
+      contentType: i === 5 ? 'text/html; charset=utf-8' : 'application/octet-stream',
+    }));
+    const boundary = 'forge-assets-0123456789abcdef';
+    const body = encodeAssetBucket(parts, boundary);
+    expect(body.contentType).toBe(`multipart/form-data; boundary=${boundary}`);
+    expect(body.data.buffer.byteLength).toBe(body.data.byteLength);
+    const form = await new Response(body.data, {
+      headers: { 'content-type': body.contentType },
+    }).formData();
+    const entries = [...form.entries()] as Array<[string, File]>;
+    expect(entries.map(([name]) => name)).toEqual(parts.map((p) => p.hash));
+    for (const [i, [, file]] of entries.entries()) {
+      expect(file.name).toBe(parts[i]!.hash);
+      expect(file.type).toBe(parts[i]!.contentType);
+      expect(Buffer.from(await file.text(), 'base64').equals(Buffer.from(contents[i]!))).toBe(true);
+    }
+    expect(() => encodeAssetBucket(parts, 'short')).toThrow(/boundary/);
+    expect(() =>
+      encodeAssetBucket([{ ...parts[0]!, contentType: 'text/html\r\nX-Evil: 1' }], boundary),
+    ).toThrow(/invalid asset part/);
+    expect(() => encodeAssetBucket([{ ...parts[0]!, hash: 'not-a-hash' }], boundary)).toThrow(
+      /invalid asset part/,
+    );
+  });
+
+  it('uploads one bucket at a time', async () => {
+    const hashes = files.map((f) => assetHash(f.path, f.content));
+    let inFlight = 0;
+    let most = 0;
+    let answered = 0;
+    const { client } = make([
+      {
+        method: 'POST',
+        path: `${A}/workers/scripts/lp-moon/assets-upload-session`,
+        handler: () => ok({ jwt: SESSION_JWT, buckets: [[hashes[0]], [hashes[1]]] }),
+      },
+      {
+        method: 'POST',
+        path: `${A}/workers/assets/upload`,
+        handler: async () => {
+          inFlight += 1;
+          most = Math.max(most, inFlight);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          inFlight -= 1;
+          answered += 1;
+          return answered === 2 ? ok({ jwt: COMPLETION_JWT }, {}, 201) : ok({ jwt: null }, {}, 202);
+        },
+      },
+    ]);
+    expect((await client.uploadAssets('lp-moon', files)).jwt).toBe(COMPLETION_JWT);
+    expect(most).toBe(1);
   });
 
   it('retries a bucket upload (content-addressed) and keeps the session token out of errors', async () => {

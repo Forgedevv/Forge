@@ -41,9 +41,13 @@ export type WorkersPlan = 'free' | 'paid';
 
 const MIB = 1024 * 1024;
 
+/**
+ * `maxTotalBytes` is the same 32 MiB as the artifact reader (artifacts.ts): every byte of a version
+ * is held in memory by the builder until it is uploaded.
+ */
 export const ASSET_LIMITS: Readonly<Record<WorkersPlan, Readonly<AssetLimits>>> = {
-  free: { maxFiles: 20_000, maxFileBytes: 25 * MIB, maxTotalBytes: 512 * MIB },
-  paid: { maxFiles: 100_000, maxFileBytes: 25 * MIB, maxTotalBytes: 512 * MIB },
+  free: { maxFiles: 20_000, maxFileBytes: 25 * MIB, maxTotalBytes: 32 * MIB },
+  paid: { maxFiles: 100_000, maxFileBytes: 25 * MIB, maxTotalBytes: 32 * MIB },
 };
 
 /** One file of the assets: its URL path (`/about.html`) and its bytes. */
@@ -273,8 +277,12 @@ export interface UploadedAssets {
   uploaded: number;
 }
 
-/** Parallel bucket uploads (wrangler uses 3). */
-export const BUCKET_CONCURRENCY = 3;
+/**
+ * Bucket uploads in flight at once. One: each bucket is encoded into one buffer just before it is
+ * sent, so the host holds the export plus a single encoded bucket, never several (wrangler sends
+ * 3 at once; a site has one or two buckets).
+ */
+export const BUCKET_CONCURRENCY = 1;
 
 /**
  * Uploads the assets of a version (module comment) and returns the completion JWT. Every hash a
