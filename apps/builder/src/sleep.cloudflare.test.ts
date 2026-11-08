@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BuildSlots } from './build-slots.js';
 import { jobAnnotations, modeAnnotations } from './cloudflare/names.js';
 import type { SiteCloudflare } from './pipeline/cloudflare-mode.js';
+import { SiteUpgradeRequiredError } from './pipeline/cloudflare-packaging.js';
 import { StepAbortedError } from './pipeline/context.js';
 import {
   initialSiteConfig,
@@ -285,6 +286,23 @@ describe('cloudflare: sleep mode', () => {
     expect(h.github.count('commitFiles')).toBe(0);
     expect(h.runner.runs).toEqual([]);
     expect(h.store.get(LAUNCHPAD_ID).status).toBe('live');
+  });
+
+  it('refuses, before any commit, a repository from before the Cloudflare packaging', async () => {
+    const h = await setup();
+    const old = new Map(
+      [...h.github.commits.get(head(h))!.files].filter(
+        ([path]) => !path.startsWith('src/forge/worker/'),
+      ),
+    );
+    h.github.forceBranch(REPO, 'main', old, 'Old template');
+    const before = head(h);
+    const err = await sleepLaunchpad(h.deps, LAUNCHPAD_ID).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SiteUpgradeRequiredError);
+    expect(head(h)).toBe(before);
+    expect(mode(h)).toBe('live');
+    expect(packaged(h)).toBe(0);
+    expect(h.cf.count('uploadVersion')).toBe(0);
   });
 
   it('never touches a disabled launchpad or a disabled site', async () => {

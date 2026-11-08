@@ -2,6 +2,7 @@ import type { JobRow } from '@forge/shared';
 import { isPreviewHostFor, jobAnnotations, siteScript } from '../cloudflare/names.js';
 import { cutIfDisabledAfterDeploy, type CutDeps } from '../disable.js';
 import type { JobContext, JobOutcome } from '../worker.js';
+import { assertCloudflarePackagingOf } from './cloudflare-packaging.js';
 import {
   activeVersionOf,
   deployVersionOnce,
@@ -167,6 +168,7 @@ export async function releaseOnCloudflare(
   if (snapshot.commitSha !== input.releaseSha) {
     throw new PipelineError('the release commit read back is not the one released');
   }
+  assertCloudflarePackagingOf(snapshot.files);
   const site = await packageCommit(deps, job, jobCtx, snapshot.files, vars);
 
   // 2. Production Worker, assets and version: nothing public changes yet.

@@ -51,6 +51,7 @@ import {
   type VersionAnnotations,
 } from '../cloudflare/names.js';
 import type { SiteProbeExpectation, SiteProbeResult } from '../cloudflare/probe.js';
+import { CLOUDFLARE_PACKAGING } from './cloudflare-packaging.js';
 import {
   PACKAGE_SCRIPT,
   SITE_ENV_FILE,
@@ -163,8 +164,19 @@ export function templateFiles(): Map<string, FakeFile> {
           {
             name: 'launchpad',
             private: true,
-            scripts: { build: 'next build' },
-            dependencies: { '@forge/core': '0.1.0', next: '15.5.0', react: '19.0.0' },
+            // What the Cloudflare packaging needs (pipeline/cloudflare-packaging.ts).
+            scripts: {
+              build: 'next build',
+              'build:cloudflare': 'node src/forge/worker/build.mjs',
+              'build:worker': 'node src/forge/worker/build.mjs worker',
+            },
+            dependencies: {
+              '@forge/core': 'npm:@forgedevv/core@0.4.0',
+              '@forge/shared': 'npm:@forgedevv/shared@0.4.0',
+              next: '15.5.0',
+              react: '19.0.0',
+            },
+            devDependencies: { esbuild: '0.28.2' },
           },
           null,
           2,
@@ -191,6 +203,10 @@ export function templateFiles(): Map<string, FakeFile> {
     ],
     ['next.config.ts', text('export default {};\n')],
     ['src/forge/BuyButton.tsx', text('export function BuyButton() {\n  return null;\n}\n')],
+    // The locked files of the Cloudflare packaging (the fakes never read their contents).
+    ...CLOUDFLARE_PACKAGING.files
+      .filter((file) => file !== 'next.config.ts')
+      .map((file): [string, FakeFile] => [file, text(`// ${file} (FORGE locked zone)\n`)]),
     ['src/theme/theme.css', text(':root {\n  --primary: #7c3aed;\n}\n')],
     ['src/content/index.ts', text("export const content = { title: 'Launchpad' };\n")],
     [

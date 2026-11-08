@@ -10,6 +10,7 @@ import {
   uploadSiteVersion,
   type ActiveVersion,
 } from './cloudflare-site.js';
+import { assertCloudflarePackagingOf } from './cloudflare-packaging.js';
 import { guard, type PackageSiteFn } from './context.js';
 import { PipelineError } from './errors.js';
 import type { RepoSource } from './repo-snapshot.js';
@@ -163,6 +164,8 @@ export async function deployModeBuild(
   if (snapshot.commitSha !== input.sha) {
     throw new PipelineError('the commit read back is not the one of the mode change');
   }
+  // A repository from before the Cloudflare packaging: refused before any packaging.
+  assertCloudflarePackagingOf(snapshot.files);
   const slot = cf.slots ? await cf.slots.acquire(signal) : undefined;
   let site;
   try {

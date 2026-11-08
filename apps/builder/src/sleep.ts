@@ -9,6 +9,7 @@ import {
   productionVersionOf,
   type SiteCloudflare,
 } from './pipeline/cloudflare-mode.js';
+import { assertCloudflarePackagingOf } from './pipeline/cloudflare-packaging.js';
 import {
   guard,
   poolConfigKeys,
@@ -199,8 +200,12 @@ export async function setLaunchpadMode(
     throw new PipelineError('the site is disabled by FORGE');
   }
   if (config.slug !== lp.slug) throw new PipelineError('forge.config.json slug does not match');
-  // Cloudflare: refused before any commit when the site was never released there.
-  if (deps.cloudflare !== undefined) await productionVersionOf(deps.cloudflare.client, lp.slug);
+  // Cloudflare: refused before any commit when the site was never released there, or when its
+  // repository predates the Cloudflare packaging (the team upgrades it first).
+  if (deps.cloudflare !== undefined) {
+    await productionVersionOf(deps.cloudflare.client, lp.slug);
+    assertCloudflarePackagingOf((await deps.cloudflare.repoSource.snapshot(repo.name, sha)).files);
+  }
 
   let committed = false;
   if (config.mode !== target) {

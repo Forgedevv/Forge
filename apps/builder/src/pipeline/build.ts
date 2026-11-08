@@ -11,6 +11,7 @@ import {
   modifyTaskPrompt,
 } from '../prompts/index.js';
 import { runAgent } from './agent.js';
+import { assertCloudflarePackagingOf } from './cloudflare-packaging.js';
 import { publishCloudflarePreview } from './cloudflare-preview.js';
 import {
   guard,
@@ -383,6 +384,9 @@ export async function runBuildStep(
 
   // Job folder, agent, scan, local build.
   const snapshot = await deps.repoSource.snapshot(repo.name, repo.defaultBranch);
+  // Cloudflare: a repository from before the Cloudflare packaging (an old modification target,
+  // or a template repository not prepared again) is refused before the agent runs.
+  if (cloudflare) assertCloudflarePackagingOf(snapshot.files);
   const baseline = prepareBaseline(kind, snapshot, lp);
   const files = await codeAndCheck(deps, job, jobCtx, kind, lp, baseline, stepStartedAt);
 

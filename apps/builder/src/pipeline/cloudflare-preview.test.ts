@@ -7,6 +7,7 @@ import { PROJECT_SERVER_SECRETS, siteEnvProductionFile } from '../site-env.js';
 import { rpcRelayToken } from '../relay-token.js';
 import { siteVariables } from './cloudflare-site.js';
 import { jobBranch, StepAbortedError } from './context.js';
+import { SiteUpgradeRequiredError } from './cloudflare-packaging.js';
 import { PipelineError, SiteBuildError } from './errors.js';
 import { createPipelineHandler } from './index.js';
 import { REVIEW_DEFAULTS } from './review/config.js';
@@ -19,6 +20,7 @@ import {
   LAUNCHPAD_ID,
   makeJobsRoot,
   MODIFY_JOB_ID,
+  templateFiles,
 } from './test-fakes.js';
 import {
   designAgent,
@@ -246,6 +248,28 @@ describe('cloudflare: preview of a new site', () => {
       // The job's own Worker is removed even after the abort.
       expect(h.cloudflare.previewsOf('moonpad'), op).toEqual([]);
     }
+  });
+});
+
+describe('cloudflare: repository from before the Cloudflare packaging', () => {
+  it('fails with a typed error before the agent runs, and touches nothing on Cloudflare', async () => {
+    const h = harness();
+    h.github.onCall = (op) => {
+      // The repository the job starts from lacks the site Worker (an old template).
+      if (op !== 'protectDefaultBranch') return;
+      const old = templateFiles();
+      old.delete('src/forge/worker/index.ts');
+      old.delete('src/forge/worker/site-worker.ts');
+      h.github.forceBranch(REPO, 'main', old, 'Old template');
+    };
+    const err = await runStep(h, building()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SiteUpgradeRequiredError);
+    expect((err as SiteUpgradeRequiredError).missing).toEqual([
+      'src/forge/worker/index.ts',
+      'src/forge/worker/site-worker.ts',
+    ]);
+    expect(h.runner.stepsRun()).toEqual([]);
+    expect(h.cloudflare.calls).toEqual([]);
   });
 });
 
