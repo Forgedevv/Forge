@@ -88,7 +88,6 @@ describe('locked zones', () => {
       'src/lib/util.ts',
       'src/middleware.ts',
       'middleware.ts',
-      'vercel.json',
       '.github/workflows/x.yml',
       'scripts/postinstall.js',
       'src/styles/x.css',

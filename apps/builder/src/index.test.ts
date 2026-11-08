@@ -2,11 +2,13 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { BUILDER_CLOUDFLARE_ENV } from '@forge/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { json, stubFetch } from './http-mock.js';
 import {
   BUILDER_ADDRESSES,
   BUILDER_ENV_NAMES,
+  checkCloudflareAtStartup,
   checkStartupConfig,
   loadBuilderEnv,
   pipelineGateway,
@@ -171,6 +173,98 @@ describe('builder environment', () => {
   });
 });
 
+const CF_TOKEN = 'cfTokenSecretValue_0123456789abcdefABCDEF';
+const CF_ACCOUNT = '0123456789abcdef0123456789abcdef';
+const CF_ZONE = 'fedcba9876543210fedcba9876543210';
+const CF_ENV = {
+  BUILDER_SITE_HOSTING: 'cloudflare',
+  FORGE_CF_API_TOKEN: CF_TOKEN,
+  FORGE_CF_ACCOUNT_ID: CF_ACCOUNT,
+  CF_WORKERS_SUBDOMAIN: 'forgesites',
+};
+const cfOk = (result: unknown) => json({ success: true, errors: [], messages: [], result });
+
+/** Cloudflare routes of a start-up check (the account answers `subdomain`, the zone `zoneName`). */
+function cloudflareRoutes(subdomain = 'forgesites', zoneName = 'clients.test') {
+  return [
+    {
+      method: 'GET',
+      path: '/client/v4/user/tokens/verify',
+      handler: () => cfOk({ id: 'tok', status: 'active' }),
+    },
+    {
+      method: 'GET',
+      path: `/client/v4/accounts/${CF_ACCOUNT}/workers/subdomain`,
+      handler: () => cfOk({ subdomain }),
+    },
+    {
+      method: 'GET',
+      path: `/client/v4/zones/${CF_ZONE}`,
+      handler: () =>
+        cfOk({ id: CF_ZONE, name: zoneName, status: 'active', account: { id: CF_ACCOUNT } }),
+    },
+  ];
+}
+
+describe('Cloudflare hosting settings', () => {
+  it('are read only in Cloudflare mode, and name invalid variables without their values', () => {
+    expect(checkStartupConfig(baseEnv()).cloudflare).toBeNull();
+    expect(loadBuilderEnv(baseEnv()).BUILDER_SITE_HOSTING).toBe('vercel');
+    expect(checkStartupConfig(baseEnv(CF_ENV)).cloudflare).toEqual({
+      token: CF_TOKEN,
+      accountId: CF_ACCOUNT,
+      workersSubdomain: 'forgesites',
+      zoneId: undefined,
+      clientsDomain: 'clients.test',
+      plan: 'free',
+      compatibilityDate: '2026-10-01',
+    });
+    const message = errorOf(() =>
+      checkStartupConfig(
+        baseEnv({ ...CF_ENV, FORGE_CF_API_TOKEN: 'leaky-short', CF_WORKERS_SUBDOMAIN: undefined }),
+      ),
+    );
+    expect(message).toBe(
+      'invalid Cloudflare environment: FORGE_CF_API_TOKEN, CF_WORKERS_SUBDOMAIN',
+    );
+    expect(message).not.toContain('leaky-short');
+    expect(errorOf(() => loadBuilderEnv(baseEnv({ BUILDER_SITE_HOSTING: 'netlify' })))).toMatch(
+      /BUILDER_SITE_HOSTING/,
+    );
+  });
+
+  it('checks the account and logs what it checked, never the token', async () => {
+    const stub = stubFetch(cloudflareRoutes());
+    const lines: Array<{ obj: object; msg: string | undefined }> = [];
+    const settings = checkStartupConfig(
+      baseEnv({ ...CF_ENV, CF_CLIENTS_ZONE_ID: CF_ZONE }),
+    ).cloudflare!;
+    await checkCloudflareAtStartup(
+      settings,
+      { info: (obj: object, msg?: string) => void lines.push({ obj, msg }) },
+      stub.fetch,
+    );
+    expect(stub.calls.map((c) => c.path)).toEqual([
+      '/client/v4/user/tokens/verify',
+      `/client/v4/accounts/${CF_ACCOUNT}/workers/subdomain`,
+      `/client/v4/zones/${CF_ZONE}`,
+    ]);
+    expect(lines).toEqual([
+      {
+        obj: {
+          tokenKind: 'user',
+          workersSubdomain: 'forgesites',
+          zone: 'clients.test',
+          zoneStatus: 'active',
+          plan: 'free',
+        },
+        msg: 'cloudflare account checked',
+      },
+    ]);
+    expect(JSON.stringify(lines)).not.toContain(CF_TOKEN);
+  });
+});
+
 describe('registry token (decision D26: @forge/core is public on npm)', () => {
   it('regression: the builder reads no GitHub Packages token and passes none to the pipeline', async () => {
     expect(BUILDER_ENV_NAMES).not.toContain('GITHUB_PACKAGES_TOKEN');
@@ -212,6 +306,8 @@ describe('.env.example', () => {
       'VERCEL_TEAM_ID',
       'NEXT_PUBLIC_FORGE_RPC_RELAY_URL',
       'R2_PUBLIC_URL',
+      ...BUILDER_CLOUDFLARE_ENV,
+      'BUILDER_SITE_HOSTING',
     ];
     for (const name of expected) expect(names.has(name), name).toBe(true);
     for (const line of lines) {
@@ -464,6 +560,39 @@ describe('builder process', () => {
       }),
     ).rejects.toThrow(/TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID required on mainnet-beta/);
     expect(docker.calls).toEqual([]);
+  });
+
+  it('in Cloudflare mode, refuses to start when the account does not match, before anything runs', async () => {
+    jobsRoot = await mkdtemp(path.join(tmpdir(), 'forge-builder-start-'));
+    for (const [over, routes, expected] of [
+      [{}, cloudflareRoutes('alibenyezza1994'), /CF_WORKERS_SUBDOMAIN does not match/],
+      [
+        { CF_CLIENTS_ZONE_ID: CF_ZONE },
+        cloudflareRoutes('forgesites', 'other.app'),
+        /is not CLIENTS_DOMAIN/,
+      ],
+    ] as const) {
+      const stub = stubFetch([
+        { method: 'GET', path: '/v1/health', handler: () => json({ ok: true, cluster: 'devnet' }) },
+        ...routes,
+      ]);
+      vi.stubGlobal('fetch', stub.fetch);
+      const docker = fakeDocker();
+      const p = startBuilder({
+        env: { ...sandboxEnv(jobsRoot), ...CF_ENV, ...over },
+        logger: silentLogger(),
+        handleSignals: false,
+        spawn: docker.spawn,
+        gatewayPort: 0,
+      });
+      await expect(p).rejects.toThrow(expected);
+      const message = await p.catch((e: unknown) => String(e));
+      expect(message).not.toContain(CF_TOKEN);
+      expect(message).not.toContain('alibenyezza1994');
+      // Nothing else ran: no sandbox cleanup, no database call.
+      expect(docker.calls).toEqual([]);
+      expect(stub.calls.some((c) => c.path.startsWith('/rest/'))).toBe(false);
+    }
   });
 
   it('refuses to start without the sandbox gateway upstream', async () => {

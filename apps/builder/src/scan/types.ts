@@ -52,12 +52,14 @@ export type RuleId =
   | 'encoding-invalid'
   | 'node-modules'
   | 'patch-package'
+  | 'hosting-config'
   // Manifests and config
   | 'forge-config-locked-field'
   | 'forge-config-invalid'
   | 'forge-config-unsafe-value'
   | 'forge-core-dependency'
   | 'lockfile-forge-core'
+  | 'forge-toolchain-locked'
   // Content
   | 'parse-error'
   | 'solana-address'

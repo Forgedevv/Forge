@@ -129,6 +129,42 @@ describe('loadSandboxConfig', () => {
   });
 });
 
+describe('host-only APIs (Cloudflare above all)', () => {
+  it('are never reachable from a sandbox, whatever the operator configures', () => {
+    for (const npm of [
+      ['registry.npmjs.org', 'api.cloudflare.com'],
+      ['*.cloudflare.com'],
+      ['dash.cloudflare.com'],
+      ['api.vercel.com'],
+      ['api.github.com'],
+    ]) {
+      expect(
+        () =>
+          resolveSandboxConfig({ image: ID, proxyImage: ID, jobsRoot: ROOT, egressHosts: { npm } }),
+        npm.join(','),
+      ).toThrow(/only the builder host may call/);
+    }
+    expect(() =>
+      resolveSandboxConfig({
+        image: ID,
+        proxyImage: ID,
+        jobsRoot: ROOT,
+        gateway: { host: 'api.cloudflare.com', port: 443 },
+      }),
+    ).toThrow(/only the builder host may call/);
+    // The defaults never include one, for any preset combination.
+    const c = resolveSandboxConfig({
+      image: ID,
+      proxyImage: ID,
+      jobsRoot: ROOT,
+      gateway: { host: 'host.docker.internal', port: 8787 },
+    });
+    const proxy = buildProxyConfig(['npm', 'gateway'], c);
+    expect(proxy.allowHosts).toEqual(['registry.npmjs.org']);
+    expect(JSON.stringify(proxy)).not.toMatch(/cloudflare|vercel|api\.github/);
+  });
+});
+
 describe('egress helpers', () => {
   const config = resolveSandboxConfig({
     image: ID,

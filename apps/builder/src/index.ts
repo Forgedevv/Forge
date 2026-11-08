@@ -5,6 +5,12 @@ import { requireAddresses } from '@forge/core';
 import { OPS, SolanaCluster } from '@forge/shared';
 import { z } from 'zod';
 import { createAlerter } from './alerts.js';
+import {
+  checkCloudflareAccount,
+  cloudflareSettingsFromEnv,
+  createCloudflareClient,
+  type CloudflareSettings,
+} from './cloudflare/index.js';
 import { createSupabaseJobsDb } from './db.js';
 import { createGateway, DEFAULT_PRICING, type Gateway } from './gateway/index.js';
 import { createGithubClient, githubOptionsFromEnv } from './github.js';
@@ -52,8 +58,10 @@ import { createWorkerLogger, runWorker } from './worker/run.js';
  * @forge/core), public variables of client
  * projects, sandbox step timeouts against the cap on one job, sandbox configuration, visual
  * review setting, the signer's cluster (its health route must report SOLANA_CLUSTER; an
- * unreachable signer is retried a few times with backoff, then the start-up fails), removal of
- * sandbox containers and job folders left by a crash, then the gateway listens and the worker
+ * unreachable signer is retried a few times with backoff, then the start-up fails), with
+ * `BUILDER_SITE_HOSTING=cloudflare` the Cloudflare account (active token, `workers.dev` subdomain
+ * equal to CF_WORKERS_SUBDOMAIN, zone CF_CLIENTS_ZONE_ID equal to CLIENTS_DOMAIN when set), removal
+ * of sandbox containers and job folders left by a crash, then the gateway listens and the worker
  * starts polling.
  */
 
@@ -97,6 +105,12 @@ const BuilderEnvSchema = z.object({
   SIGNER_TIMEOUT_MS: intFromEnv(120_000, 5_000, 600_000),
   /** `<slug>.<CLIENTS_DOMAIN>` for every client site. */
   CLIENTS_DOMAIN: z.string().min(4),
+  /**
+   * Hosting of the client sites. `vercel` (default) until the Cloudflare pipeline lands (CF-08 to
+   * CF-11); `cloudflare` already reads the Cloudflare settings and checks the account at
+   * start-up (cloudflare/startup.ts). Removed with the Vercel code (CF-15).
+   */
+  BUILDER_SITE_HOSTING: z.enum(['vercel', 'cloudflare']).default('vercel'),
   BUILDER_SLEEP_ENABLED: boolFromEnv(true),
   BUILDER_SLEEP_INTERVAL_HOURS: intFromEnv(24, 1, 24 * 7),
   /** Disabled launchpads: their sites are cut at startup, every sleep cycle and this often. */
@@ -166,6 +180,8 @@ export function loadBuilderEnv(env: Record<string, string | undefined>): Builder
 export function checkStartupConfig(env: Record<string, string | undefined>): {
   config: BuilderEnv;
   projectEnv: Record<string, string>;
+  /** The Cloudflare settings, read only with `BUILDER_SITE_HOSTING=cloudflare`. */
+  cloudflare: CloudflareSettings | null;
 } {
   const config = loadBuilderEnv(env);
   const cleaned = withoutEmpty(env);
@@ -181,7 +197,49 @@ export function checkStartupConfig(env: Record<string, string | undefined>): {
   if (picked.vars.SOLANA_CLUSTER !== config.SOLANA_CLUSTER) {
     throw new Error('SOLANA_CLUSTER of client projects does not match the builder cluster');
   }
-  return { config, projectEnv: picked.vars };
+  const cloudflare =
+    config.BUILDER_SITE_HOSTING === 'cloudflare' ? cloudflareSettingsFromEnv(cleaned) : null;
+  return { config, projectEnv: picked.vars, cloudflare };
+}
+
+/**
+ * Checks the Cloudflare account against the settings (cloudflare/startup.ts): the builder refuses
+ * to start when the token is not active, or when the `workers.dev` subdomain or the zone it sees
+ * do not match the configuration. Logs what it checked (no token, no value read from the
+ * account beyond what the configuration already says).
+ */
+export async function checkCloudflareAtStartup(
+  settings: CloudflareSettings,
+  logger: Pick<WorkerLogger, 'info'>,
+  fetchImpl?: typeof fetch,
+): Promise<void> {
+  const client = createCloudflareClient({
+    token: settings.token,
+    accountId: settings.accountId,
+    plan: settings.plan,
+    compatibilityDate: settings.compatibilityDate,
+    ...(settings.zoneId !== undefined ? { zoneId: settings.zoneId } : {}),
+    ...(settings.clientsDomain !== undefined ? { clientsDomain: settings.clientsDomain } : {}),
+    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+    // Start-up: a short wait, then fail.
+    maxAttempts: 3,
+    timeoutMs: 15_000,
+  });
+  const checked = await checkCloudflareAccount(client, {
+    workersSubdomain: settings.workersSubdomain,
+    zoneId: settings.zoneId,
+    clientsDomain: settings.clientsDomain,
+  });
+  logger.info(
+    {
+      tokenKind: checked.tokenKind,
+      workersSubdomain: checked.workersSubdomain,
+      zone: checked.zone?.name ?? null,
+      zoneStatus: checked.zone?.status ?? null,
+      plan: settings.plan,
+    },
+    'cloudflare account checked',
+  );
 }
 
 /**
@@ -262,7 +320,7 @@ export interface StartBuilderOptions {
 export async function startBuilder(opts: StartBuilderOptions = {}): Promise<BuilderProcess> {
   // Every loader below gets the same environment, empty values removed.
   const env = withoutEmpty(opts.env ?? process.env);
-  const { config, projectEnv } = checkStartupConfig(env);
+  const { config, projectEnv, cloudflare } = checkStartupConfig(env);
   const logger = opts.logger ?? createWorkerLogger(config.BUILDER_LOG_LEVEL);
   // The worker below runs with its default cap on one job: the sandbox step timeouts in use
   // (BUILD_DEFAULTS) and the agent's must fit in it, or a slow build would be cut mid-job.
@@ -296,6 +354,10 @@ export async function startBuilder(opts: StartBuilderOptions = {}): Promise<Buil
     { cluster: signerHealth.cluster, signerOk: signerHealth.ok },
     'signer cluster checked',
   );
+
+  // Cloudflare hosting: the account must be the configured one before anything runs. The client
+  // sites are still deployed by the Vercel pipeline until CF-08 wires the Cloudflare one.
+  if (cloudflare !== null) await checkCloudflareAtStartup(cloudflare, logger);
 
   const runner = createSandboxRunner(sandboxConfig, {
     logger,
