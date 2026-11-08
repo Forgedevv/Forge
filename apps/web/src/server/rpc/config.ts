@@ -7,6 +7,7 @@ import {
   DEFAULT_LIMITS,
   MAX_REQUEST_COST,
   MAX_SENDS_PER_REQUEST,
+  serverShares,
   type BucketRule,
   type CallerClass,
   type RelayLimits,
@@ -65,6 +66,9 @@ import { MIN_SERVER_TOKEN_SECRET_BYTES, readServerTokenSecret } from './server-t
  *                             RPC_RELAY_GLOBAL_ANONYMOUS_UNITS_PER_MINUTE override one class.
  *                             RPC_RELAY_ANONYMOUS_IP_UNITS_PER_MINUTE is no longer read: anonymous
  *                             callers share the per-IP limit (RPC_RELAY_IP_UNITS_PER_MINUTE).
+ *                             RPC_RELAY_SERVER_UNITS_PER_MINUTE (one launchpad's server routes,
+ *                             default 1200) is capped to 10% of the server class ceiling, so a
+ *                             few flooded sites never starve the others (fair share, limits.ts).
  */
 
 export type Env = Readonly<Record<string, string | undefined>>;
@@ -305,7 +309,8 @@ export function readLimits(env: Env): RelayLimits {
   return {
     ip: units('RPC_RELAY_IP_UNITS_PER_MINUTE', d.ip),
     origin: units('RPC_RELAY_ORIGIN_UNITS_PER_MINUTE', d.origin),
-    server: units('RPC_RELAY_SERVER_UNITS_PER_MINUTE', d.server),
+    // One launchpad never gets more than its share of the server class (limits.ts).
+    ...serverShares(globalServer, units('RPC_RELAY_SERVER_UNITS_PER_MINUTE', d.server)),
     anonymousGlobal: units('RPC_RELAY_ANONYMOUS_UNITS_PER_MINUTE', d.anonymousGlobal),
     sendPerCaller: sends('RPC_RELAY_SENDS_PER_MINUTE', d.sendPerCaller),
     sendServer: sends('RPC_RELAY_SERVER_SENDS_PER_MINUTE', d.sendServer),

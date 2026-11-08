@@ -900,6 +900,73 @@ describe('rate limits', () => {
     expect((await viaServer(sun, '76.76.21.1')).res.status).toBe(200);
   });
 
+  it('keeps the server class fair: a few flooded launchpads never starve the others', async () => {
+    const slugs = ['flood-a', 'flood-b', 'flood-c', 'quiet'];
+    const directory: LaunchpadDirectory = {
+      snapshot: () =>
+        Promise.resolve({
+          activeSlugs: new Set(slugs),
+          sleepingSlugs: new Set<string>(),
+          siteOrigins: new Map<string, string>(),
+          previewOrigins: new Map<string, string>(),
+          loadedAt: 0,
+        }),
+    };
+    // Class ceiling 100 units; one launchpad at most 50; fair share 10; overflow 30 for all.
+    const relay = makeRelay({
+      directory,
+      limits: {
+        globalServer: rule(100),
+        server: rule(50),
+        serverFairShare: rule(10),
+        globalServerOverflow: rule(30),
+      },
+    });
+    const viaServer = (slug: string) =>
+      send(relay, call('getSlot'), {
+        origin: null,
+        token: deriveRelayToken(SECRET, slug),
+        ip: '2a06:98c0:3600::103',
+      });
+    // Each getSlot costs 2 units (overhead, then the call). The flooded sites spend their fair
+    // share, then the overflow: together never more than 3 x 10 + 30 = 60 of the 100.
+    const served: Record<string, number> = {};
+    for (const slug of ['flood-a', 'flood-b', 'flood-c']) {
+      served[slug] = 0;
+      for (let i = 0; i < 40; i++) {
+        if ((await viaServer(slug)).res.status !== 200) break;
+        served[slug] += 1;
+      }
+    }
+    expect(served).toEqual({ 'flood-a': 20, 'flood-b': 5, 'flood-c': 5 });
+    // Without the fair share, two of them (50 each) would have drained the class: the quiet
+    // site still gets its whole fair share.
+    for (let i = 0; i < 5; i++) expect((await viaServer('quiet')).res.status).toBe(200);
+    const limited = relay.logger.entries.filter((e) => e.event === 'rate_limited');
+    expect(new Set(limited.map((e) => e.fields.bucket))).toEqual(
+      new Set(['global:server-overflow']),
+    );
+    // Buckets are logged by family: never a slug in a bucket name.
+    expect(JSON.stringify(limited.map((e) => e.fields.bucket))).not.toContain('flood');
+  });
+
+  it('caps one launchpad to its share of the server class, fair share or not', async () => {
+    const relay = makeRelay({
+      limits: {
+        globalServer: rule(1_000),
+        server: rule(8),
+        serverFairShare: rule(4),
+        globalServerOverflow: rule(500),
+      },
+    });
+    const moon = deriveRelayToken(SECRET, 'moonpad');
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      statuses.push((await send(relay, call('getSlot'), { origin: null, token: moon })).res.status);
+    }
+    expect(statuses).toEqual([200, 200, 200, 200, 429]);
+  });
+
   it('gives browser and anonymous callers the same per-IP bucket', async () => {
     const relay = makeRelay({ limits: { ip: rule(6) } });
     const ip = '192.0.2.1';

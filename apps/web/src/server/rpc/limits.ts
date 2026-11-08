@@ -13,6 +13,15 @@
  *   customer reaches this app with the same `CF-Connecting-IP` (2a06:98c0:3600::103, one /64
  *   bucket): keyed on its IP, any Worker, an attacker's included, could drain the budget of every
  *   client site. The token names the launchpad and is the only key of these calls.
+ *   Fair share inside the server class (`serverShares`): anyone can make a site's server routes
+ *   call the relay (they are public pages' API routes), so a few flooded sites must not starve
+ *   the others. One slug never gets more than `SERVER_SLUG_MAX_SHARE` of the class ceiling (its
+ *   `server:<slug>` bucket is capped to it). Within its fair share (`server-fair:<slug>`,
+ *   `SERVER_FAIR_SHARE` of the ceiling) a slug draws on the class ceiling alone; past it, it also
+ *   draws on one overflow bucket shared by every slug over its share (`global:server-overflow`,
+ *   `SERVER_OVERFLOW_SHARE` of the ceiling). Flooded sites together thus spend at most the
+ *   overflow plus their fair shares, and the rest of the class ceiling stays for the sites within
+ *   theirs (with the defaults: at least half of it for up to 25 flooded sites at once).
  * Class ceilings (enforced, `global:<class>`): the FORGE site (and localhost outside production),
  * client sites (recorded client and sleeping sites, previews), server-token callers, anonymous
  * callers. Each class has its own ceiling, so traffic of one class (e.g. rotating IPs without an
@@ -50,7 +59,15 @@ export interface RelayLimits {
   ip: BucketRule;
   /** Alert-only: logged when one origin exceeds it, never refused. */
   origin: BucketRule;
+  /** Per launchpad on the server tier (capped to `SERVER_SLUG_MAX_SHARE` of `globalServer`). */
   server: BucketRule;
+  /** Fair share of one launchpad in the server class (`SERVER_FAIR_SHARE` of `globalServer`). */
+  serverFairShare: BucketRule;
+  /**
+   * What launchpads over their fair share draw on, all together (`SERVER_OVERFLOW_SHARE` of
+   * `globalServer`).
+   */
+  globalServerOverflow: BucketRule;
   /** Alert-only: logged when all anonymous traffic together exceeds it, never refused. */
   anonymousGlobal: BucketRule;
   /** sendTransaction calls per browser / anonymous caller (client IP). */
@@ -123,6 +140,46 @@ export function classCeilingRule(
   return perMinute(totalUnitsPerMinute * CLASS_SHARES[callerClass], CLASS_BURST_SECONDS);
 }
 
+/** Largest share of the server class ceiling one launchpad may spend (its `server:<slug>` cap). */
+export const SERVER_SLUG_MAX_SHARE = 0.1;
+/** Share of the server class ceiling each launchpad draws on without touching the overflow. */
+export const SERVER_FAIR_SHARE = 0.02;
+/** Share of the server class ceiling all launchpads over their fair share draw on, together. */
+export const SERVER_OVERFLOW_SHARE = 0.5;
+/** Burst of the fair-share buckets, in seconds of their sustained rate. */
+const SERVER_SHARE_BURST_SECONDS = 30;
+
+const unitsPerMinute = (rule: BucketRule): number => rule.refillPerSecond * 60;
+
+/**
+ * The server-tier buckets sized from the server class ceiling (`globalServer`): the per-launchpad
+ * rule capped to `SERVER_SLUG_MAX_SHARE` of it, the fair share and the overflow. A per-launchpad
+ * rule already below the cap is kept as it is.
+ */
+export function serverShares(
+  globalServer: BucketRule,
+  server: BucketRule,
+): Pick<RelayLimits, 'server' | 'serverFairShare' | 'globalServerOverflow'> {
+  const ceiling = unitsPerMinute(globalServer);
+  const cap = ceiling * SERVER_SLUG_MAX_SHARE;
+  return {
+    server:
+      unitsPerMinute(server) <= cap
+        ? server
+        : {
+            capacity: Math.max(
+              MAX_REQUEST_COST,
+              Math.round(server.capacity * (cap / unitsPerMinute(server))),
+            ),
+            refillPerSecond: cap / 60,
+          },
+    serverFairShare: perMinute(ceiling * SERVER_FAIR_SHARE, SERVER_SHARE_BURST_SECONDS),
+    globalServerOverflow: perMinute(ceiling * SERVER_OVERFLOW_SHARE, CLASS_BURST_SECONDS),
+  };
+}
+
+const DEFAULT_GLOBAL_SERVER = classCeilingRule('server', DEFAULT_GLOBAL_UNITS_PER_MINUTE);
+
 /**
  * Defaults, per server instance. A trade on a client site costs about 40-80 units over a minute
  * (quote reads, simulation, send, then status polling); a page view with balance polling a few
@@ -131,13 +188,14 @@ export function classCeilingRule(
 export const DEFAULT_LIMITS: RelayLimits = {
   ip: perMinute(600, 30),
   origin: perMinute(12_000, 30),
-  server: perMinute(1_200, 30),
+  // 1 200 units a minute asked for one launchpad, capped to 10% of the server class (900).
+  ...serverShares(DEFAULT_GLOBAL_SERVER, perMinute(1_200, 30)),
   anonymousGlobal: perMinute(600, 30),
   sendPerCaller: sendsPerMinute(6, 6),
   sendServer: sendsPerMinute(30, 10),
   globalForge: classCeilingRule('forge', DEFAULT_GLOBAL_UNITS_PER_MINUTE),
   globalSites: classCeilingRule('sites', DEFAULT_GLOBAL_UNITS_PER_MINUTE),
-  globalServer: classCeilingRule('server', DEFAULT_GLOBAL_UNITS_PER_MINUTE),
+  globalServer: DEFAULT_GLOBAL_SERVER,
   globalAnonymous: classCeilingRule('anonymous', DEFAULT_GLOBAL_UNITS_PER_MINUTE),
 };
 
