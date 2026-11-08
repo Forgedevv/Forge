@@ -1,6 +1,12 @@
 /// <reference types="node" />
 import { describe, expect, it, vi } from 'vitest';
-import { createHttpClient, parseRetryAfter, redactSecrets, ServiceError } from './http.js';
+import {
+  createHttpClient,
+  parseRetryAfter,
+  readApiError,
+  redactSecrets,
+  ServiceError,
+} from './http.js';
 import { empty, json, stubFetch, type Route } from './http-mock.js';
 
 function make(routes: Route[], extra: Record<string, unknown> = {}) {
@@ -292,6 +298,62 @@ describe('request building', () => {
       }),
     ).rejects.toMatchObject({ kind: 'invalid_input' });
     expect(stub.calls).toHaveLength(0);
+  });
+});
+
+describe('Cloudflare', () => {
+  it('names its errors CloudflareError and reads the Cloudflare error envelope', async () => {
+    const { client } = make(
+      [
+        {
+          method: 'GET',
+          path: '/x',
+          handler: () =>
+            json(
+              {
+                success: false,
+                errors: [
+                  { code: 10007, message: 'This Worker does not exist on your account.' },
+                  { code: 10000, message: 'second' },
+                ],
+                messages: [],
+                result: null,
+              },
+              404,
+            ),
+        },
+      ],
+      { service: 'cloudflare' },
+    );
+    const err = await client.request({ method: 'GET', path: '/x' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ServiceError);
+    expect(err).toMatchObject({
+      name: 'CloudflareError',
+      service: 'cloudflare',
+      kind: 'not_found',
+      apiCode: '10007',
+      message:
+        'cloudflare GET /x failed with 404: This Worker does not exist on your account.; second',
+    });
+    expect(readApiError({ success: false, errors: [] })).toEqual({ message: '', code: undefined });
+    expect(readApiError({ errors: [{ code: 'x1', message: 'm' }] })).toEqual({
+      message: 'm',
+      code: 'x1',
+    });
+    expect(readApiError({ errors: [null, 3] })).toEqual({ message: '', code: undefined });
+    expect(new ServiceError('github', 'auth', 'x').name).toBe('GithubError');
+    expect(new ServiceError('vercel', 'auth', 'x').name).toBe('VercelError');
+  });
+
+  it('does not wait out a 429 when the caller asks it not to', async () => {
+    const { stub, client, sleeps } = make([
+      { method: 'POST', path: '/x', handler: () => json({}, 429, { 'retry-after': '2' }) },
+    ]);
+    await expect(
+      client.request({ method: 'POST', path: '/x', body: {}, retryRateLimited: false }),
+    ).rejects.toMatchObject({ kind: 'rate_limited', status: 429, retryAfterMs: 2_000 });
+    expect(stub.calls).toHaveLength(1);
+    expect(sleeps).toEqual([]);
   });
 });
 
