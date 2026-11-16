@@ -5,6 +5,7 @@ import { FORGE_USER_AGENT } from './client.js';
 import {
   createSiteProbe,
   probeSite,
+  PROBE_DEFAULT_ATTEMPTS,
   PROBE_WORKER_PATH,
   type SiteProbeExpectation,
 } from './probe.js';
@@ -155,6 +156,20 @@ describe('probeSite', () => {
       expect((await probeSite(expectation(over), { fetch: stub.fetch })).ok).toBe(false);
     }
     expect(stub.calls).toEqual([]);
+  });
+
+  it('keeps probing a new host for at least a minute before giving up', async () => {
+    const sleeps: number[] = [];
+    const stub = stubFetch(site({ '/': () => empty(404, {}) }));
+    const result = await probeSite(expectation(), {
+      fetch: stub.fetch,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.attempts).toBe(PROBE_DEFAULT_ATTEMPTS);
+    expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBeGreaterThanOrEqual(60_000);
   });
 
   it('is bound to its transport by createSiteProbe', async () => {

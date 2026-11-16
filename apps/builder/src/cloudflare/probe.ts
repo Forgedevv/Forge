@@ -16,12 +16,18 @@ import { FORGE_USER_AGENT } from './client.js';
  *
  * Requests carry the descriptive FORGE User-Agent (the Browser Integrity Check of `workers.dev`
  * refuses some default agents, spike section 6.8), follow no redirect and never read a body.
- * A new route or deployment takes a few seconds to be served everywhere (spike V2, V4): the
- * checks are retried for a while, and the last problem is reported.
+ * A new route or deployment takes a few seconds to be served everywhere (spike V2, V4), and a
+ * brand-new `workers.dev` host sometimes answers Cloudflare's 404 for more than 16 s (CF-14
+ * recette, 2026-11-16: a preview failed its probe, then the rebuilt one passed): the checks are
+ * retried for about 90 s, and the last problem is reported.
  */
 
 /** A path no site route answers: the FORGE site Worker answers 404 for an unknown `/api/` path. */
 export const PROBE_WORKER_PATH = '/api/forge-probe';
+
+/** Probe window: a new `workers.dev` host can take tens of seconds to answer (see above). */
+export const PROBE_DEFAULT_ATTEMPTS = 30;
+export const PROBE_DEFAULT_INTERVAL_MS = 3_000;
 
 export interface SiteProbeExpectation {
   /** `https://<host>`, no path. */
@@ -44,9 +50,9 @@ export interface SiteProbeResult {
 export interface SiteProbeOptions {
   fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
-  /** Default 8. */
+  /** Default 30 (with the default interval, about 90 s before a failure is reported). */
   attempts?: number;
-  /** Wait between attempts. Default 2 s. */
+  /** Wait between attempts. Default 3 s. */
   intervalMs?: number;
   /** Per request. Default 10 s. */
   timeoutMs?: number;
@@ -93,8 +99,8 @@ export async function probeSite(
   const doFetch = options.fetch ?? fetch;
   const sleep =
     options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const attempts = Math.max(1, options.attempts ?? 8);
-  const intervalMs = options.intervalMs ?? 2_000;
+  const attempts = Math.max(1, options.attempts ?? PROBE_DEFAULT_ATTEMPTS);
+  const intervalMs = options.intervalMs ?? PROBE_DEFAULT_INTERVAL_MS;
   const timeoutMs = options.timeoutMs ?? 10_000;
   const checks: Check[] = [
     { path: '/', status: 200 },
