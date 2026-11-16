@@ -37,6 +37,12 @@ describe('no runtime secrets in the client site', () => {
     });
   }
 
+  it("never asks fetch for redirect 'error' (the Cloudflare Workers runtime throws on it)", () => {
+    const pattern = /redirect\s*:\s*['"`]error['"`]/;
+    const offenders = files.filter((file) => pattern.test(readFileSync(file, 'utf8')));
+    expect(offenders.map((file) => relative(root, file))).toEqual([]);
+  });
+
   it('does not import a storage SDK', () => {
     const offenders = files.filter((file) => /@aws-sdk\//.test(readFileSync(file, 'utf8')));
     expect(offenders.map((file) => relative(root, file))).toEqual([]);

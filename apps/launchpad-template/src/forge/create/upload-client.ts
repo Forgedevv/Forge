@@ -248,7 +248,9 @@ export function createUploadClient(options: UploadClientOptions): UploadClient {
         method: init.method,
         headers: init.headers,
         body: init.body as BodyInit,
-        redirect: 'error',
+        // Never followed. `manual`, not `error`: the Cloudflare Workers runtime refuses
+        // the `error` redirect mode (a TypeError on every call). `send` refuses any redirect answer.
+        redirect: 'manual',
       }));
   const retries = options.retries ?? 2;
   const sleep = options.sleep ?? defaultSleep;
@@ -270,6 +272,14 @@ export function createUploadClient(options: UploadClientOptions): UploadClient {
         res = await doFetch(url, init);
       } catch {
         continue;
+      }
+      // A redirect is never followed (status 0: an opaque redirect).
+      if (res.status === 0 || (res.status >= 300 && res.status < 400)) {
+        throw new UploadError(
+          'refused',
+          'The FORGE upload service answered with a redirect.',
+          res.status,
+        );
       }
       if (res.status >= 500 && attempt < retries) continue;
       return res;

@@ -228,6 +228,36 @@ describe('createUploadClient', () => {
     });
   });
 
+  it('never follows a redirect and refuses it without retrying', async () => {
+    for (const status of [0, 301, 302, 307, 308]) {
+      const moved = vi
+        .fn<UploadFetch>()
+        .mockResolvedValue(reply(status, {}, { location: 'https://evil.example/' }));
+      await expect(client(moved).uploadCoin(request, PNG)).rejects.toMatchObject({
+        code: 'refused',
+        status,
+      });
+      expect(moved).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('uses fetch with redirect manual by default (Workers refuse redirect error)', async () => {
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 302, headers: { location: '/' } }));
+    try {
+      await expect(
+        createUploadClient({ apiBase: 'https://app.forge.example', slug: 'moon' }).uploadCoin(
+          request,
+          PNG,
+        ),
+      ).rejects.toMatchObject({ code: 'refused', status: 302 });
+      expect(spy.mock.calls[0]?.[1]).toMatchObject({ redirect: 'manual' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('refuses a receipt that does not match the ticket', async () => {
     const fetch = vi
       .fn<UploadFetch>()
