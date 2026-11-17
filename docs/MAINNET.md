@@ -13,6 +13,10 @@ Related: `docs/OPERATIONS.md` (alerts, kill switches, day-to-day), `docs/INTERFA
 - Errors and logs name variables, never values. `SOLANA_CLUSTER` defaults to `devnet` everywhere (PLANEXECUTE.md rule 4): on mainnet it must be set explicitly, on every service.
 - Booleans: signer `*_PAUSED` and `*_DRY_RUN` accept `true`/`false`/`1`/`0`; `FORGE_CONVERT_LIVE` is live only when exactly `true` (`jobs/convert.ts`); `FORGE_BUYBACK_LIVE` accepts exactly `true` or `false` (`jobs/buyback.ts`).
 
+### Service processes (systemd)
+
+The builder and the signer must be the main process of their unit: `ExecStart=<node> --import tsx src/index.ts` (working directory `apps/builder` or `apps/signer`), never `pnpm exec tsx src/index.ts`. Under `pnpm exec`, a stop makes pnpm exit at once and systemd kills node with it (seen in acceptance run CF-14: 70 ms), so the graceful shutdown never runs: a job in flight keeps its lock until it goes stale (`OPS.jobLockStaleMinutes`, 45 min), then fails after approval and needs manual handling (D18). Keep the default `KillMode=control-group` and a `TimeoutStopSec` above the 30 s shutdown (the default 90 s is fine). Check after an install: `ps -o comm= -p $(systemctl show -p MainPID --value forge-builder)` prints `node`.
+
 ## 1. Fixed public values (in the repo, not environment)
 
 | Value | Where | Note |
