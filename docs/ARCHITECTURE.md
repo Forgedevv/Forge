@@ -15,7 +15,7 @@ Everything that touches money is either **frozen** (`@forge/core`, pinned versio
                    │  chat, API,  │                     │ jobs
                    │  dashboard   │                     ▼
                    └──────┬───────┘          ┌──────────────────────┐
-                          │ /api/rpc (relay) │  apps/builder        │  VPS 1 (Hetzner)
+                          │ /api/rpc (relay) │  apps/builder        │  VPS 1 (OVH)   
                           │                  │  worker + Docker     │
                           │                  │  AI gateway          │──► Anthropic API
                           │                  │  scan, packaging     │──► GitHub (client repo)
@@ -23,7 +23,7 @@ Everything that touches money is either **frozen** (`@forge/core`, pinned versio
                           │                             │ private signed HTTP (HMAC)
                           ▼                             ▼
                    ┌──────────────┐          ┌──────────────────────┐
-                   │ Helius RPC   │◄─────────│  apps/signer         │  VPS 2 (Hetzner)
+                   │ Helius RPC   │◄─────────│  apps/signer         │  VPS 2 (OVH)   
                    └──────┬───────┘          │  creator wallets     │
                           │                  │  claims, buyback     │──► Telegram (alerts)
                           ▼                  └──────────┬───────────┘
@@ -109,8 +109,8 @@ Until CF-15 the builder can still publish on Vercel (`BUILDER_SITE_HOSTING=verce
 |---|---|---|
 | Cloudflare Workers Paid (1 account, dedicated to the client sites) | client sites and previews (replaces Vercel Pro, which is never taken); the free plan is used for development, Paid is required before mainnet for the CPU limit of the two API routes | $5/month |
 | Web VPS | `apps/web` behind the Cloudflare tunnel | already paid |
-| Hetzner VPS 1 | builder, Docker, AI gateway, scan | ~$10/month |
-| Hetzner VPS 2 | signer, buyback, alerts | ~$5/month |
+| VPS 1 (OVH) | builder, Docker, AI gateway, scan | ~$10/month |
+| VPS 2 (OVH) | signer, buyback, alerts | ~$5/month |
 | Supabase | database + realtime | $0 in dev, $25/month at public launch |
 | Helius | devnet + mainnet RPC | $0 in dev, $49/month at public launch |
 | Cloudflare R2 | coin images and metadata | free tier |
