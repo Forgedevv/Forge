@@ -109,7 +109,7 @@ export const UploadTicket = z.object({
   image: z.object({
     uploadUrl: HttpsUrl,
     method: z.literal('PUT'),
-    headers: z.record(z.string()),
+    headers: z.record(z.string(), z.string()),
     publicUrl: HttpsUrl,
   }),
   metadata: z.object({ publicUrl: HttpsUrl }),

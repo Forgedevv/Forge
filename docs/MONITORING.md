@@ -113,14 +113,16 @@ Everything about the money and build workers (signer jobs, builder queue, stuck 
 
 Exact versions are the ones pinned in each `package.json` (all pinned exactly, no ranges) and resolved in `pnpm-lock.yaml` at the commit above. Package managers: `pnpm@10.17.1` (root `packageManager`), Node `>=20` (`engines`).
 
-**Root `pnpm.overrides`** (`package.json`): `rpc-websockets: 9.3.10`. It forces every consumer of `rpc-websockets` (reached through `@solana/web3.js` 1.99.0) to that version. The lockfile header repeats it (`overrides:`).
+**Root `pnpm.overrides`** (`package.json`): `rpc-websockets: 9.3.10`. It forces every consumer of `rpc-websockets` (reached through `@solana/web3.js` 1.99.0) to that version. The other overrides only lift a vulnerable transitive version to the first patched release of the same major (`cross-spawn`, `follow-redirects`, `ip-address`, `lodash`, `postcss`, `postcss-selector-parser`, `protobufjs`, `terser`, `ws` 7 and 8); each key is scoped to the vulnerable range, so a later upstream bump replaces it. The lockfile header repeats them (`overrides:`).
+
+Advisories left open on purpose (`pnpm audit --prod`), all transitive and with no patch in the same major: `bigint-buffer` (no patched release; `@solana/spl-token`, reads on-chain buffers), `decode-uri-component` 0.2 and `zod` 3.22 (WalletConnect adapter, browser only), `toml` 3 (`@coral-xyz/anchor`, parses local files only), `uuid` 8 and 9 and `stream-json` 1 (`jayson` and the Solflare SDK). Recheck them at each upgrade of `@solana/web3.js`, the wallet adapters or Anchor.
 
 ### Production code
 
 | Package | Version | Where | Why it matters |
 |---|---|---|---|
-| `next` | `16.4.1` | apps/web | The FORGE site and the RPC relay, internet-facing, on the web VPS behind the Cloudflare tunnel |
-| `next` | `15.5.28` | apps/launchpad-template | Client sites (Pages Router), each served publicly. A site keeps the version it was built with: a template bump reaches only the sites built after it. **A different major from the web app: watch both lines** |
+| `next` | `16.4.5` | apps/web | The FORGE site and the RPC relay, internet-facing, on the web VPS behind the Cloudflare tunnel |
+| `next` | `15.5.29` | apps/launchpad-template | Client sites (Pages Router), each served publicly. A site keeps the version it was built with: a template bump reaches only the sites built after it. **A different major from the web app: watch both lines** |
 | `react`, `react-dom` | `19.3.0` | apps/web, template | Rendering, server components in the web app |
 | `@solana/web3.js` | `1.99.0` | web, signer, core, template, devnet-tests | Builds and parses every transaction; signer keys use it |
 | `@solana/spl-token` | `0.4.15` | signer, core, template, devnet-tests | Token instructions in money paths |
@@ -136,8 +138,7 @@ Exact versions are the ones pinned in each `package.json` (all pinned exactly, n
 | `@solana/wallet-adapter-phantom` | `0.9.30` | template | Wallet connection |
 | `@solana/wallet-adapter-solflare` | `0.6.34` | template | Wallet connection |
 | `@supabase/supabase-js` | `2.117.2` | web | Database client (service role on the server, anon on the public flags route) |
-| `zod` | `4.6.5` | web, builder, signer, shared | Validation of every API input and of the gateway/signer contracts |
-| `zod` | `3.25.76` | template | A different major in client sites |
+| `zod` | `4.6.6` | web, builder, signer, shared, template | Validation of every API input and of the gateway/signer contracts |
 | `bs58` | `6.0.0` | template (direct only) | Base58 decoding. Transitive copies in the lockfile: `4.0.1`, `5.0.0`, `6.0.0` |
 | `bn.js` | `5.2.5` | signer, core, template, devnet-tests | Amounts. Transitive `4.12.5` also present |
 | `@noble/hashes` | `1.8.0` | core | Hashing. Other `@noble/curves` and `@noble/hashes` versions are transitive |
@@ -164,7 +165,7 @@ Transitive packages of the Solana tree worth tracking, with the versions in the 
 
 ### Template versions, separately
 
-Client sites are built from `apps/launchpad-template`, so the versions to watch for them are the "template" rows above: `next` 15.5.28, `react` and `react-dom` 19.3.0, `@solana/web3.js` 1.99.0, `@solana/spl-token` 0.4.15, `@meteora-ag/dynamic-bonding-curve-sdk` 1.5.13, `@coral-xyz/anchor` 0.31.1, `@jup-ag/wallet-adapter` 0.2.6, `@solana/wallet-adapter-phantom` 0.9.30, `@solana/wallet-adapter-solflare` 0.6.34, `bs58` 6.0.0, `bn.js` 5.2.5, `zod` 3.25.76, `@tanstack/react-query` 4.44.0, `ky` 1.14.3, `superstruct` 2.0.2. In a client repository `@forge/core` and `@forge/shared` are the published npm packages `@forgedevv/core` and `@forgedevv/shared`, pinned to an exact version (decision D26 in docs/DECISIONS.md; `apps/builder/src/sandbox/config.ts:70`). The workspace version of `@forge/core` and `@forge/shared` is `0.4.0`. Builds of client sites install with `pnpm install --frozen-lockfile --ignore-scripts` or `npm ci --ignore-scripts` (`apps/builder/src/sandbox/build.ts:140-153`) and refuse to install without a lockfile (`build.ts:224`).
+Client sites are built from `apps/launchpad-template`, so the versions to watch for them are the "template" rows above: `next` 15.5.29, `react` and `react-dom` 19.3.0, `@solana/web3.js` 1.99.0, `@solana/spl-token` 0.4.15, `@meteora-ag/dynamic-bonding-curve-sdk` 1.5.13, `@coral-xyz/anchor` 0.31.1, `@jup-ag/wallet-adapter` 0.2.6, `@solana/wallet-adapter-phantom` 0.9.30, `@solana/wallet-adapter-solflare` 0.6.34, `bs58` 6.0.0, `bn.js` 5.2.5, `zod` 4.6.6, `@tanstack/react-query` 4.44.0, `ky` 1.14.3, `superstruct` 2.0.2. In a client repository `@forge/core` and `@forge/shared` are the published npm packages `@forgedevv/core` and `@forgedevv/shared`, pinned to an exact version (decision D26 in docs/DECISIONS.md; `apps/builder/src/sandbox/config.ts:70`). The workspace version of `@forge/core` and `@forge/shared` is `0.4.0`. Builds of client sites install with `pnpm install --frozen-lockfile --ignore-scripts` or `npm ci --ignore-scripts` (`apps/builder/src/sandbox/build.ts:140-153`) and refuse to install without a lockfile (`build.ts:224`).
 
 An advisory on any template dependency affects every deployed client site, and a fix reaches a site only through a new build of that site.
 

@@ -162,7 +162,7 @@ describe('publish-core: workspace manifests', () => {
     expect(published.publishConfig).toEqual({ access: 'public', registry: REGISTRY });
     const shared = buildPublishManifest(readManifest('packages/shared'), versions) as Manifest;
     expect(shared.name).toBe('@forgedevv/shared');
-    expect(shared.dependencies).toEqual({ zod: '4.6.5' });
+    expect(shared.dependencies).toEqual({ zod: '4.6.6' });
   });
 
   it('refuses unknown packages, unpublished workspace dependencies and inexact versions', () => {
