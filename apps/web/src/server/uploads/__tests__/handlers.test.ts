@@ -5,7 +5,16 @@ import { UPLOAD_PRE_LIMITS, UploadHttpError } from '../contract';
 import { createUploadHandlers, type UploadHandlerDeps } from '../handlers';
 import { SlidingWindowLimiter } from '../rate-limit';
 import type { UploadService } from '../service';
-import { harness, LIVE, pngBytes, putImage, signedRequest, T0, type Harness } from './helpers';
+import {
+  harness,
+  LIVE,
+  pngBytes,
+  putImage,
+  signedRequest,
+  T0,
+  WORKERS_SITE_HOST,
+  type Harness,
+} from './helpers';
 
 const API = 'https://forge.app';
 const SECRET = Buffer.from('relay-token-secret-for-tests-0123456789abcdef', 'utf8');
@@ -246,7 +255,7 @@ describe('server token and pre-limits', () => {
     }
   });
 
-  it('limits per client IP before checking the token', async () => {
+  it('limits requests without a valid token per client IP, never a valid token', async () => {
     const h = harness();
     const calls: string[] = [];
     const handlers = handlersFor(h, [], { service: () => unreachable(calls) });
@@ -254,23 +263,86 @@ describe('server token and pre-limits', () => {
       const res = await handlers.createUpload(post('/x', '{bad', {}, null), 'moonpad');
       expect(res.status).toBe(401);
     }
-    const limited = await handlers.createUpload(post('/x', signedRequest()), 'moonpad');
+    // The IP's budget for unauthenticated requests is spent, on both routes.
+    const limited = await handlers.createUpload(post('/x', '{bad', {}, 'garbage'), 'moonpad');
     expect(limited.status).toBe(429);
     expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
-    // The complete route shares the per-IP budget.
     const done = await handlers.completeUpload(
-      post('/x', { mint: signedRequest().mint }),
+      post('/x', { mint: signedRequest().mint }, {}, null),
       'moonpad',
       'A'.repeat(22),
     );
     expect(done.status).toBe(429);
-    // Another IP still passes the pre-limits.
+    // A valid token from the same IP is not limited per IP: it reaches the body checks.
+    const valid = await handlers.createUpload(post('/x', '{bad'), 'moonpad');
+    expect(valid.status).toBe(400);
+    // Another IP still gets its own budget for unauthenticated requests.
     const other = await handlers.createUpload(
-      post('/x', '{bad', { 'x-real-ip': '76.76.21.10' }),
+      post('/x', '{bad', { 'x-real-ip': '76.76.21.10' }, null),
       'moonpad',
     );
-    expect(other.status).toBe(400);
+    expect(other.status).toBe(401);
     expect(calls).toEqual([]);
+  });
+
+  // Every Cloudflare Worker (any customer's) reaches the web with the same CF-Connecting-IP: the
+  // client sites' calls must be keyed on their server token, or one Worker stops them all.
+  describe('calls from Cloudflare Workers (one shared egress IP)', () => {
+    const WORKER_IP = '2a06:98c0:3600::103';
+    const fromWorker = (body: unknown, token: string | null, ip = WORKER_IP) =>
+      post('/x', body, { 'cf-connecting-ip': ip, 'x-real-ip': '198.51.100.7' }, token);
+
+    it('lets garbage from any Worker spend nothing of the client sites', async () => {
+      vi.stubEnv('FORGE_TRUSTED_PROXY', 'cloudflare');
+      const h = harness();
+      const handlers = handlersFor(h);
+      // An attacker's Worker floods the routes with bad tokens from the shared address (and the
+      // same /64), until its per-IP budget is gone.
+      for (let i = 0; i < UPLOAD_PRE_LIMITS.ip.limit; i++) {
+        const ip = i % 2 === 0 ? WORKER_IP : '2a06:98c0:3600::7';
+        const res = await handlers.createUpload(fromWorker('{bad', 'garbage', ip), 'moonpad');
+        expect(res.status).toBe(401);
+      }
+      expect((await handlers.createUpload(fromWorker('{bad', null), 'moonpad')).status).toBe(429);
+      // The client site's Worker, same address, still creates its coin, signed for the exact
+      // workers.dev host recorded for it.
+      h.store.addLaunchpad({ ...LIVE, siteHost: WORKERS_SITE_HOST });
+      const image = pngBytes(1024);
+      const request = signedRequest({ image, host: WORKERS_SITE_HOST });
+      const created = await handlers.createUpload(fromWorker(request, MOON_TOKEN), 'moonpad');
+      expect(created.status).toBe(200);
+      const ticket = (await created.json()) as Awaited<ReturnType<UploadService['issue']>>;
+      expect(await putImage(h, ticket, image)).toBe(200);
+      const done = await handlers.completeUpload(
+        fromWorker({ mint: request.mint }, MOON_TOKEN),
+        'moonpad',
+        ticket.uploadId,
+      );
+      expect(done.status).toBe(200);
+    });
+
+    it('gives every launchpad its own budget behind the same address', async () => {
+      vi.stubEnv('FORGE_TRUSTED_PROXY', 'cloudflare');
+      const h = harness();
+      const calls: string[] = [];
+      const handlers = handlersFor(h, [], { service: () => unreachable(calls) });
+      // More requests from the shared address than the per-IP rule would ever let through.
+      expect(UPLOAD_PRE_LIMITS.serverIssue.limit).toBeLessThan(UPLOAD_PRE_LIMITS.ip.limit);
+      const total = UPLOAD_PRE_LIMITS.ip.limit + 1;
+      const sun = deriveRelayToken(SECRET, 'sun-pad');
+      let moonPassed = 0;
+      for (let i = 0; i < total; i++) {
+        const res = await handlers.createUpload(fromWorker('{bad', MOON_TOKEN), 'moonpad');
+        if (res.status === 400) moonPassed += 1;
+        else expect(res.status).toBe(429);
+      }
+      // moonpad got exactly its own budget, keyed on its token.
+      expect(moonPassed).toBe(UPLOAD_PRE_LIMITS.serverIssue.limit);
+      // sun-pad, behind the very same address, is untouched.
+      const sunRes = await handlers.createUpload(fromWorker('{bad', sun), 'sun-pad');
+      expect(sunRes.status).toBe(400);
+      expect(calls).toEqual([]);
+    });
   });
 
   it('keys ticket and complete limits on the server token, across IPs', async () => {

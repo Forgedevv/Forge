@@ -6,14 +6,22 @@ import {
   verify as verifySignature,
 } from 'node:crypto';
 import { PublicKey, type Keypair } from '@solana/web3.js';
+import { ipBucket } from '../ip-bucket';
+import { siteRuntime, type SiteRuntime } from '../site-runtime';
+
+export { ipBucket };
 
 /**
  * LOCKED ZONE. Server-only guards of the coin preparation route: per-IP rate limit, single-use
  * nonces and ed25519 verification of the wallet authorization.
  *
- * The limiter and the nonce store live in the memory of one server instance. On a serverless host
- * they are best effort (instances do not share them); the FORGE upload endpoint enforces both
- * again durably (per wallet, per launchpad, `(wallet, nonce)` consumed once).
+ * The limiter and the nonce store live in the memory of one server instance. They are best effort:
+ * on a serverless host instances do not share them, and on Cloudflare Workers each isolate has its
+ * own copy (Cloudflare starts many isolates, so a client spread over them is rarely limited here).
+ * The real limits are enforced by FORGE, keyed by this site's server token (`../server-relay.ts`):
+ * the RPC relay and the FORGE upload endpoint count per launchpad, per
+ * wallet, and consume each `(wallet, nonce)` once, durably. Server-to-FORGE calls from Workers all
+ * reach FORGE from one shared Cloudflare address, so the token, not the IP, identifies the site.
  */
 
 export interface RateLimitDecision {
@@ -97,15 +105,30 @@ export function createNonceStore(options: {
   };
 }
 
-/** Client IP: first `X-Forwarded-For` hop (set by the hosting proxy), else the socket address. */
+/**
+ * Client IP, the key of the per-IP limits. Depends on the host (`siteRuntime()`):
+ *
+ * - `cloudflare` (the FORGE site Worker): `cf-connecting-ip` only, bucketed by `ipBucket`, else
+ *   `unknown` (one shared key, so a missing header never disables the limit). Cloudflare sets it
+ *   to the address of the connection and drops a value sent by the client, while
+ *   `x-forwarded-for`, `true-client-ip` and the like reach the Worker exactly as the client wrote
+ *   them: none of them, nor the socket address, is read.
+ * - `vercel` (until CF-15): the first `X-Forwarded-For` hop (Vercel overwrites the header), else
+ *   `X-Real-IP`, else the socket address.
+ */
 export function clientIp(
   headers: Record<string, string | string[] | undefined>,
   socketAddress?: string,
+  runtime: SiteRuntime = siteRuntime(),
 ): string {
   const header = (name: string) => {
     const value = headers[name];
     return Array.isArray(value) ? value[0] : value;
   };
+  if (runtime === 'cloudflare') {
+    const connecting = header('cf-connecting-ip');
+    return (connecting ? ipBucket(connecting) : null) ?? 'unknown';
+  }
   const forwarded = header('x-forwarded-for')?.split(',')[0]?.trim();
   if (forwarded) return forwarded.slice(0, 64);
   const real = header('x-real-ip')?.trim();

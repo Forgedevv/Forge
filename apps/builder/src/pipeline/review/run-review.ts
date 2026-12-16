@@ -2,7 +2,7 @@ import type { JobRow } from '@forge/shared';
 import type { RepoFile } from '../../github.js';
 import { builderSystemPrompt } from '../../prompts/index.js';
 import { reviewTaskPrompt } from '../../prompts/review.js';
-import { BUILD_DEFAULTS, type SandboxRunner } from '../../sandbox/index.js';
+import { BUILD_DEFAULTS, type SandboxRunner, type SiteTarget } from '../../sandbox/index.js';
 import type { JobContext } from '../../worker.js';
 import { runAgent } from '../agent.js';
 import {
@@ -10,6 +10,7 @@ import {
   jobFields,
   safeAlert,
   say,
+  siteHostingOf,
   StepAbortedError,
   type LaunchpadContext,
   type PipelineDeps,
@@ -41,7 +42,9 @@ import {
  *
  *   capture   a separate sandbox run of the review image: no network (loopback only), no secret,
  *             the pass 1 workdir read-only, output only into a fresh folder. It starts the built
- *             site (`next start`) and a headless browser, and writes screenshots + a layout report.
+ *             site (`next start`; for a Cloudflare site, a static server over the export `out/`
+ *             that routes like the FORGE site Worker) and a headless browser, and writes
+ *             screenshots + a layout report.
  *   validate  on the host, everything from the container is untrusted (capture-output.ts).
  *   pass 2    a fresh workdir with exactly the pass 1 files plus `.forge-review/`, the agent again
  *             (same sandbox, gateway and token rules; what is left of the job budget, capped).
@@ -85,13 +88,17 @@ export interface VisualReviewInput {
   deadline: number;
 }
 
-/** argv of the capture run, inside the review image. */
-export function captureCommand(deadlineMs: number): string[] {
+/**
+ * argv of the capture run, inside the review image: `next start` of the pass 1 folder, or the
+ * static server over its export for a site hosted on Cloudflare.
+ */
+export function captureCommand(deadlineMs: number, siteTarget: SiteTarget = 'vercel'): string[] {
   return [
     'node',
     CAPTURE_IN_CONTAINER.script,
-    '--site',
-    '/workspace',
+    ...(siteTarget === 'cloudflare'
+      ? ['--static', CAPTURE_IN_CONTAINER.staticExport]
+      : ['--site', CAPTURE_IN_CONTAINER.site]),
     '--out',
     '/output',
     '--port',
@@ -134,6 +141,8 @@ export async function runVisualReview(input: VisualReviewInput): Promise<ReviewO
     ...(deps.config.sandboxUid !== undefined ? { uid: deps.config.sandboxUid } : {}),
     ...(deps.config.sandboxGid !== undefined ? { gid: deps.config.sandboxGid } : {}),
   };
+  // A Cloudflare site is a static export: built so, and served so for the capture.
+  const siteTarget: SiteTarget = siteHostingOf(deps) === 'cloudflare' ? 'cloudflare' : 'vercel';
   const discard = (reason: ReviewDiscardReason, detail: Record<string, unknown> = {}) => {
     log.warn(jobFields(job, { reason, ...detail }), 'visual review discarded, first pass kept');
     return { applied: false as const, reason };
@@ -191,7 +200,7 @@ export async function runVisualReview(input: VisualReviewInput): Promise<ReviewO
       workspaceReadOnly: true,
       outputDir: outDir,
       // The script writes its report before this deadline, well before the container's.
-      command: captureCommand(Math.max(10_000, captureTimeoutMs - 45_000)),
+      command: captureCommand(Math.max(10_000, captureTimeoutMs - 45_000), siteTarget),
       env: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
       network: 'none',
       timeoutMs: captureTimeoutMs,
@@ -337,6 +346,7 @@ export async function runVisualReview(input: VisualReviewInput): Promise<ReviewO
       signal,
       install: { timeoutMs: Math.min(BUILD_DEFAULTS.install.timeoutMs, buildLeft) },
       build: { timeoutMs: Math.min(BUILD_DEFAULTS.build.timeoutMs, buildLeft) },
+      ...(siteTarget === 'cloudflare' ? { siteTarget } : {}),
     });
     if (!built.ok) throw new ReviewDiscarded('build_failed', { step: built.failedStep });
     guard(signal);

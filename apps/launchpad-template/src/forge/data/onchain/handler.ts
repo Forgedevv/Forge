@@ -16,7 +16,9 @@ import type { OnchainCoinService } from './service';
  * - 503 `{ error }` (never cached) when the site is not live or the chain cannot be read; 405 for
  *   any other method.
  *
- * Answers are cacheable by the CDN (`s-maxage`), so most visitors never reach the function.
+ * Answers are cacheable for `s-maxage` seconds, so most visitors never reach the handler: by the
+ * CDN on Vercel, by the FORGE site Worker in the Cloudflare cache on Workers (whose own responses
+ * the CDN does not cache; `src/forge/worker/site-worker.ts`).
  */
 
 export const LIST_CACHE_CONTROL = 'public, max-age=0, s-maxage=15, stale-while-revalidate=60';

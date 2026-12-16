@@ -10,12 +10,16 @@ export type { DailyCostSeed } from './cost-store.js';
 export { jobBranch, PIPELINE_DEFAULTS, StepAbortedError } from './context.js';
 export type {
   BuildSiteFn,
+  PackageSiteFn,
+  PipelineCloudflare,
+  PipelineCloudflareClient,
   PipelineConfig,
   PipelineDeps,
   PipelineGithub,
   PipelineSigner,
   PipelineVercel,
   ScanFn,
+  SiteHosting,
 } from './context.js';
 export { AgentFailedError, PipelineError, PolicyViolationError, SiteBuildError } from './errors.js';
 export { createGithubRepoSource } from './repo-snapshot.js';

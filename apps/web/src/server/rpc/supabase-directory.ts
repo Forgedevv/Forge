@@ -1,5 +1,11 @@
-import { trustedSiteHost } from '@forge/shared';
+import {
+  isPreviewHostOf,
+  isVercelAppHost,
+  trustedSiteHost,
+  type SiteHostTrust,
+} from '@forge/shared';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { NO_SITE_HOST_TRUST } from '../site-hosts';
 import type { SnapshotLoader } from './origins';
 
 /*
@@ -7,13 +13,18 @@ import type { SnapshotLoader } from './origins';
  * by anon under RLS). Two bounded queries per refresh, whatever the traffic:
  * - launchpads whose site may call the relay: id + slug + status + site_host, paged. Active ones
  *   (`draft` or `live`) get every tier; sleeping ones only the browser origin of their site, for
- *   the creator fee claim (decision D29). A recorded `site_host` (migration 0011) adds the exact
- *   origin `https://<site_host>` for that launchpad only, when it is one the builder records:
- *   `<one label>.vercel.app`, or exactly `<slug>.<CLIENTS_DOMAIN>` (trustedSiteHost); any other
- *   value is ignored. A host listed for two launchpads is dropped for both (the column is unique:
- *   never expected);
+ *   the creator fee claim (decision D29). A recorded `site_host` (migrations 0011 and 0018) adds
+ *   the exact origin `https://<site_host>` for that launchpad only, when it is one the launchpad
+ *   may have (trustedSiteHost, site-hosts.ts): exactly `lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev`
+ *   or `<slug>.<CLIENTS_DOMAIN>`, and `<one label>.vercel.app` only while FORGE_TRUST_VERCEL_HOSTS
+ *   is on. Any other value (another subdomain, another launchpad's host, a preview host) is
+ *   ignored. A host listed for two launchpads is dropped for both (the column is unique: never
+ *   expected);
  * - jobs waiting for the client's approval (`preview_ready`) with their preview URL (active
- *   launchpads only).
+ *   launchpads only). The exact origin of the URL is kept only when its host has the shape of a
+ *   preview of THAT launchpad (trustedPreviewOrigin): `pv-<slug>-<12 x [a-z2-7]>.<CF_WORKERS_SUBDOMAIN>.workers.dev`,
+ *   a name only the FORGE Cloudflare account can create; a Vercel preview (`<one label>.vercel.app`)
+ *   only while FORGE_TRUST_VERCEL_HOSTS is on.
  */
 
 const PAGE_SIZE = 1000;
@@ -32,40 +43,53 @@ export class DirectoryLoadError extends Error {
   }
 }
 
-/** Exact https origin of a stored preview URL, or null. */
-export function previewOriginOf(previewUrl: unknown): string | null {
+/**
+ * The exact origin of the stored `jobs.preview_url` of launchpad `slug`, when the relay may serve
+ * it: https, default port, no credentials, and a host that is a preview of this launchpad on the
+ * configured workers.dev subdomain (`isPreviewHostOf`), or a Vercel preview while
+ * `trust.trustVercelApp`. Else null.
+ */
+export function trustedPreviewOrigin(
+  previewUrl: unknown,
+  slug: string,
+  trust: SiteHostTrust,
+): string | null {
   if (typeof previewUrl !== 'string') return null;
+  let url: URL;
   try {
-    const url = new URL(previewUrl);
-    return url.protocol === 'https:' ? url.origin : null;
+    url = new URL(previewUrl);
   } catch {
     return null;
   }
+  if (url.protocol !== 'https:' || url.port !== '' || url.username || url.password) return null;
+  const host = url.hostname;
+  if (isPreviewHostOf(host, slug, trust.workersSubdomain)) return url.origin;
+  if (trust.trustVercelApp === true && isVercelAppHost(host)) return url.origin;
+  return null;
 }
 
 /**
  * `https://<site_host>` of the stored `launchpads.site_host` of launchpad `slug`, or null when
  * absent, malformed or not a host the launchpad may have (trustedSiteHost).
  */
-export function siteOriginOf(
-  siteHost: unknown,
-  slug: string,
-  clientsDomain: string | null,
-): string | null {
-  const host = trustedSiteHost(siteHost, slug, clientsDomain);
+export function siteOriginOf(siteHost: unknown, slug: string, trust: SiteHostTrust): string | null {
+  const host = trustedSiteHost(siteHost, slug, trust);
   return host === null ? null : `https://${host}`;
 }
 
 export interface SnapshotLoaderOptions {
-  /** CLIENTS_DOMAIN: a recorded `<slug>.<domain>` host is trusted only for its own slug. */
-  clientsDomain?: string | null;
+  /**
+   * Which recorded hosts and preview hosts are trusted (site-hosts.ts). Default: none (fail
+   * closed), so only the `<slug>.<CLIENTS_DOMAIN>` origins of the relay policy remain.
+   */
+  siteHosts?: SiteHostTrust;
 }
 
 export function createSupabaseSnapshotLoader(
   db: SupabaseClient,
   options: SnapshotLoaderOptions = {},
 ): SnapshotLoader {
-  const clientsDomain = options.clientsDomain ?? null;
+  const trust = options.siteHosts ?? NO_SITE_HOST_TRUST;
   return async () => {
     const slugById = new Map<string, string>();
     const sleepingSlugs = new Set<string>();
@@ -96,7 +120,7 @@ export function createSupabaseSnapshotLoader(
         } else {
           continue;
         }
-        const origin = siteOriginOf(row.site_host, row.slug, clientsDomain);
+        const origin = siteOriginOf(row.site_host, row.slug, trust);
         if (origin === null) continue;
         const other = siteOrigins.get(origin);
         if (other !== undefined && other !== row.slug) ambiguous.add(origin);
@@ -117,7 +141,7 @@ export function createSupabaseSnapshotLoader(
     for (const row of (data ?? []) as { launchpad_id?: unknown; preview_url?: unknown }[]) {
       const slug =
         typeof row.launchpad_id === 'string' ? slugById.get(row.launchpad_id) : undefined;
-      const origin = previewOriginOf(row.preview_url);
+      const origin = slug ? trustedPreviewOrigin(row.preview_url, slug, trust) : null;
       if (slug && origin) previewOrigins.set(origin, slug);
     }
 

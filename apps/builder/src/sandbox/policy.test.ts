@@ -5,9 +5,12 @@ import {
   assertSafeEnv,
   assertSafeSecrets,
   collectHostSecrets,
+  egressHostProblem,
+  HOST_ONLY_DOMAINS,
   NEVER_IN_SANDBOX,
   SECRET_ENV,
 } from './policy.js';
+import { createRedactor } from './redact.js';
 
 const GATEWAY_TOKEN = `forge_gw_${'A'.repeat(43)}`;
 const GITHUB_PAT = `ghp_${'b'.repeat(36)}`;
@@ -183,5 +186,69 @@ describe('assertNoHostSecrets', () => {
     expect(() =>
       assertNoHostSecrets({ ...base, hostSecrets: empty, command: ['x', jwt({ role: 'anon' })] }),
     ).not.toThrow();
+  });
+});
+
+describe('Cloudflare API token (host only)', () => {
+  const CF_TOKEN = 'cfHostApiToken_0123456789abcdefghijklmn';
+
+  it('is refused by name, under every name a tool reads it from', () => {
+    for (const name of [
+      'FORGE_CF_API_TOKEN',
+      'CLOUDFLARE_API_TOKEN',
+      'CF_API_TOKEN',
+      'CLOUDFLARE_API_KEY',
+    ]) {
+      expect(NEVER_IN_SANDBOX).toContain(name);
+      expectUnsafe(() => assertSafeEnv({ [name]: 'x' }), /looks like a credential/);
+    }
+  });
+
+  it('is refused by value and redacted from the output, whatever the name it hides under', () => {
+    const hostSecrets = collectHostSecrets({
+      FORGE_CF_API_TOKEN: CF_TOKEN,
+      CF_WORKERS_SUBDOMAIN: 'forgesites',
+    });
+    expect(hostSecrets.never).toEqual([CF_TOKEN]);
+    expectUnsafe(
+      () =>
+        assertNoHostSecrets({
+          env: { SITE_NOTE: `x${CF_TOKEN}` },
+          command: [],
+          secrets: {},
+          hostSecrets,
+        }),
+      /env SITE_NOTE contains a host secret/,
+    );
+    expectUnsafe(
+      () => assertNoHostSecrets({ env: {}, command: ['curl', CF_TOKEN], secrets: {}, hostSecrets }),
+      /command\[1\] contains a host secret/,
+    );
+    const redact = createRedactor(hostSecrets.never);
+    const out = redact(`a ${CF_TOKEN} b ${Buffer.from(CF_TOKEN).toString('base64')} c`);
+    expect(out).not.toContain(CF_TOKEN);
+    expect(out).not.toContain(Buffer.from(CF_TOKEN).toString('base64'));
+  });
+});
+
+describe('egressHostProblem', () => {
+  it('refuses hosts and patterns that reach a host-only API', () => {
+    for (const host of [
+      'api.cloudflare.com',
+      'API.Cloudflare.com.',
+      'cloudflare.com',
+      '*.cloudflare.com',
+      'dash.cloudflare.com',
+      '*.com',
+      'api.vercel.com',
+      'api.github.com',
+      '*.github.com',
+    ]) {
+      expect(egressHostProblem(host), host).toMatch(/only the builder host may call/);
+    }
+    for (const host of ['registry.npmjs.org', 'github.com', 'notcloudflare.com', '*.npmjs.org']) {
+      expect(egressHostProblem(host), host).toBeUndefined();
+    }
+    expect(HOST_ONLY_DOMAINS).toContain('cloudflare.com');
   });
 });

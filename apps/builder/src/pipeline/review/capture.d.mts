@@ -30,10 +30,22 @@ export declare function findBrowser(
   exists?: (file: string) => boolean,
 ): string | null;
 export declare function browserArgs(options: { userDataDir: string; noSandbox: boolean }): string[];
+export declare const TOKEN_SHELL_FILE: string;
+export declare const NOT_FOUND_FILE: string;
+export declare function staticContentType(file: string): string;
+export declare function staticFileFor(
+  pathname: string,
+  isFile: (rel: string) => boolean,
+): { file: string; status: number } | null;
+export declare function startStaticSite(
+  exportDir: string,
+  port: number,
+): Promise<{ origin: string; stop: () => Promise<unknown> }>;
 
 export interface CaptureOptions {
   out?: string;
   site?: string;
+  static?: string;
   url?: string;
   port: number;
   browser?: string;

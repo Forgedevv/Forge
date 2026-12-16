@@ -11,6 +11,7 @@ import {
   type JobStatus,
 } from '@forge/shared';
 import type { Alerter } from './alerts.js';
+import type { BuildSlot, BuildSlots } from './build-slots.js';
 import type { JobPatch, JobsDb } from './db.js';
 import { EVENT_MESSAGES, failureEventMessage, sanitizeError } from './worker/messages.js';
 import { AgentFailedError } from './pipeline/errors.js';
@@ -89,6 +90,12 @@ export interface WorkerOptions {
   workerId?: string;
   /** Jobs processed at the same time. Default 1. */
   concurrency?: number;
+  /**
+   * Build slots shared with the site upkeep (build-slots.ts; Cloudflare hosting). Each job takes
+   * one before it is claimed and keeps it until its concurrency slot is freed: with no free slot
+   * (a sleep packaging holds it) nothing is claimed. Absent: only `concurrency` limits the jobs.
+   */
+  slots?: BuildSlots;
   /** Delay between polls when idle. Default 5 s. */
   pollIntervalMs?: number;
   /** +/- fraction of random spread on the poll delay. Default 0.2. */
@@ -189,12 +196,14 @@ const defaultSleep = (ms: number): Promise<void> =>
 export class Worker {
   readonly workerId: string;
   private readonly o: Required<
-    Omit<WorkerOptions, 'alerter' | 'workerId' | 'db' | 'handler' | 'logger'>
+    Omit<WorkerOptions, 'alerter' | 'workerId' | 'db' | 'handler' | 'logger' | 'slots'>
   >;
   private readonly db: JobsDb;
   private readonly handler: JobHandler;
   private readonly logger: WorkerLogger;
   private readonly alerter: Pick<Alerter, 'alert'> | undefined;
+  private readonly slots: BuildSlots | undefined;
+  private unsubscribeSlots: (() => void) | undefined;
 
   private readonly running = new Map<string, Running>();
   /** Jobs whose aborted handler is still pending after its slot was given back. */
@@ -211,6 +220,7 @@ export class Worker {
     this.handler = opts.handler;
     this.logger = opts.logger;
     this.alerter = opts.alerter;
+    this.slots = opts.slots;
     this.workerId =
       opts.workerId ?? `builder-${hostname()}-${process.pid}-${randomBytes(3).toString('hex')}`;
     const staleMinutes = opts.staleMinutes ?? OPS.jobLockStaleMinutes;
@@ -256,6 +266,8 @@ export class Worker {
   start(): void {
     if (this.loopPromise) return;
     this.stopping = false;
+    // A slot freed by the site upkeep: poll at once, so a waiting job gets it first.
+    this.unsubscribeSlots ??= this.slots?.onRelease(() => this.wake());
     this.logger.info(
       {
         workerId: this.workerId,
@@ -274,6 +286,8 @@ export class Worker {
    */
   async stop(): Promise<void> {
     this.stopping = true;
+    this.unsubscribeSlots?.();
+    this.unsubscribeSlots = undefined;
     this.wake();
     await this.loopPromise;
     this.loopPromise = undefined;
@@ -311,6 +325,10 @@ export class Worker {
 
     let claimed = 0;
     while (!this.stopping && this.running.size < this.o.concurrency) {
+      // Shared build slots: a job is claimed only with a slot in hand (none while the site
+      // upkeep packages a site in the last free one).
+      const slot = this.slots === undefined ? undefined : this.slots.tryAcquire();
+      if (slot === null) break;
       let job: JobRow | null;
       let kind: 'build' | 'post-approval';
       try {
@@ -322,17 +340,25 @@ export class Worker {
           kind = 'build';
         }
       } catch (err) {
+        slot?.release();
         if (claimed === 0) throw err;
         this.logger.warn({ error: sanitizeError(err) }, 'claim failed after starting jobs');
         break;
       }
-      if (!job) break;
+      if (!job) {
+        slot?.release();
+        break;
+      }
       if (this.running.has(job.id) || this.unsettled.has(job.id)) {
+        slot?.release();
         // A previous run of this job is still executing here (aborted, handler not settled).
         await this.handBack(job);
         break;
       }
-      if (!this.launch(job, kind)) break;
+      if (!this.launch(job, kind, slot)) {
+        slot?.release();
+        break;
+      }
       claimed += 1;
     }
     return claimed;
@@ -456,7 +482,7 @@ export class Worker {
 
   // ---------------------------------------------------------------- one job
 
-  private launch(job: JobRow, kind: 'build' | 'post-approval'): boolean {
+  private launch(job: JobRow, kind: 'build' | 'post-approval', slot?: BuildSlot): boolean {
     if (!isActiveJobStatus(job.status) || !EXPECTED_CLAIM[kind].includes(job.status)) {
       // The SQL function returned a status we do not expect: do not touch the job.
       this.logger.error(
@@ -495,6 +521,8 @@ export class Worker {
       })
       .finally(() => {
         this.running.delete(job.id);
+        // The build slot goes with the concurrency slot.
+        slot?.release();
         this.wake();
       });
     this.running.set(job.id, { controller, done });

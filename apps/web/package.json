@@ -25,12 +25,12 @@
     "clsx": "2.1.1",
     "lethargy": "1.0.9",
     "lucide-react": "1.52.0",
-    "next": "16.4.1",
+    "next": "16.4.5",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "tailwind-merge": "3.7.0",
     "three": "0.186.1",
-    "zod": "4.6.5"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "4.3.3",

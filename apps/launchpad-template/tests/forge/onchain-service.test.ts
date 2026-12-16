@@ -484,7 +484,8 @@ describe('launchpad coin metadata on the FORGE coin-meta route', () => {
     expect(coin?.description).toBe('The pad');
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(String(fetch.mock.calls[0]?.[0])).toBe(`${FORGE}/api/coin-meta/moon`);
-    expect(fetch.mock.calls[0]?.[1]).toMatchObject({ redirect: 'error' });
+    // `manual`: the Cloudflare Workers runtime refuses `redirect: 'error'`.
+    expect(fetch.mock.calls[0]?.[1]).toMatchObject({ redirect: 'manual' });
   });
 
   it('keeps the description but drops an image that is not on the storage origin', async () => {
@@ -522,8 +523,10 @@ describe('launchpad coin metadata on the FORGE coin-meta route', () => {
 
   it('treats a redirect as a failure', async () => {
     const fetch = vi.fn(async (_url: string, init?: RequestInit) => {
-      // What `fetch` does with `redirect: 'error'` when the server answers 3xx.
-      if (init?.redirect === 'error') throw new TypeError('fetch failed: redirect mode is error');
+      // What `fetch` returns with `redirect: 'manual'` when the server answers 3xx.
+      if (init?.redirect === 'manual') {
+        return new Response(null, { status: 302, headers: { location: 'https://evil.example/' } });
+      }
       return new Response('{}', { status: 200 });
     });
     const coin = await readCoin(`${FORGE}/api/coin-meta/moon`, fetch as never);

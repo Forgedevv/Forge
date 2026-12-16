@@ -1,4 +1,5 @@
 // @vitest-environment node
+import type { SiteHostTrust } from '@forge/shared';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -9,6 +10,7 @@ import {
   type CoinMetaSource,
 } from './handler';
 import { APPROVED_JOB_STATUSES, COIN_META_PATH, type CoinMetaRecord } from './metadata';
+import { readSiteHostTrustLenient } from '../site-hosts';
 import { createSupabaseCoinMetaSource } from './supabase-source';
 
 const SPEC = {
@@ -52,6 +54,7 @@ function record(over: Partial<CoinMetaRecord> = {}): CoinMetaRecord {
 function setup(
   rows: Record<string, CoinMetaRecord> = { moonpad: record() },
   domain = 'forge-sites.app',
+  trust: Partial<SiteHostTrust> = {},
 ) {
   let t = 1_000_000;
   const calls: string[] = [];
@@ -66,7 +69,12 @@ function setup(
   };
   const handler = createCoinMetaHandler({
     source: () => source,
-    clientsDomain: () => domain || null,
+    siteHosts: () => ({
+      clientsDomain: domain || null,
+      workersSubdomain: 'forgesites',
+      trustVercelApp: true,
+      ...trust,
+    }),
     now: () => t,
     onError: (event) => errors.push(event),
   });
@@ -212,6 +220,47 @@ describe('GET /api/coin-meta/:slug', () => {
     const { handler } = setup({ moonpad: record({ siteHost: 'moonpad.forge-sites.app' }) });
     const body = (await (await handler('moonpad')).json()) as Record<string, unknown>;
     expect(body.external_url).toBe('https://moonpad.forge-sites.app');
+  });
+
+  it('links external_url to the exact workers.dev host of the launchpad, never another', async () => {
+    const SITE = 'lp-moonpad.forgesites.workers.dev';
+    const external = async (siteHost: string, trust: Partial<SiteHostTrust> = {}) => {
+      const { handler } = setup({ moonpad: record({ siteHost }) }, 'forge-sites.app', trust);
+      return ((await (await handler('moonpad')).json()) as Record<string, unknown>).external_url;
+    };
+    expect(await external(SITE)).toBe(`https://${SITE}`);
+    for (const siteHost of [
+      'lp-moonpad.othersub.workers.dev',
+      'lp-other-pad.forgesites.workers.dev',
+      'pv-moonpad-abcdefghijkl.forgesites.workers.dev',
+    ]) {
+      expect(await external(siteHost), siteHost).toBe('https://moonpad.forge-sites.app');
+    }
+    // Not trusted without CF_WORKERS_SUBDOMAIN; Vercel not trusted once the flag is off.
+    expect(await external(SITE, { workersSubdomain: null })).toBe(
+      'https://moonpad.forge-sites.app',
+    );
+    expect(await external('lp-moonpad.vercel.app', { trustVercelApp: false })).toBe(
+      'https://moonpad.forge-sites.app',
+    );
+  });
+
+  it('reads the trusted hosts from the environment without ever failing on them', () => {
+    // Client sites on Cloudflare: Vercel is not trusted unless asked for.
+    expect(readSiteHostTrustLenient({ CF_WORKERS_SUBDOMAIN: 'ForgeSites' })).toEqual({
+      clientsDomain: null,
+      workersSubdomain: 'forgesites',
+      trustVercelApp: false,
+    });
+    // Invalid or refused values are dropped (fail closed), never thrown.
+    expect(
+      readSiteHostTrustLenient({
+        SOLANA_CLUSTER: 'mainnet-beta',
+        CLIENTS_DOMAIN: 'sites.workers.dev',
+        CF_WORKERS_SUBDOMAIN: 'a.b',
+        FORGE_TRUST_VERCEL_HOSTS: 'on',
+      }),
+    ).toEqual({ clientsDomain: null, workersSubdomain: null, trustVercelApp: false });
   });
 
   it('answers 404 (and reports it) for an approved launchpad whose spec has no usable coin', async () => {

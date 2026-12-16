@@ -71,6 +71,10 @@ export const CAPTURE_LIMITS = {
 export const CAPTURE_IN_CONTAINER = {
   script: '/opt/forge/review/capture.mjs',
   browser: '/usr/bin/chromium',
-  /** Fixed port of `next start` inside the container (loopback only, network `none`). */
+  /** Fixed port of the site server inside the container (loopback only, network `none`). */
   port: 3000,
+  /** The pass 1 folder (read-only): `next start` serves it (Vercel build). */
+  site: '/workspace',
+  /** Its static export (Cloudflare build, design B), served by the capture's static server. */
+  staticExport: '/workspace/out',
 } as const;

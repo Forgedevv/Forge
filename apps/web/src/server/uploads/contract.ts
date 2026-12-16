@@ -144,16 +144,19 @@ export const UPLOAD_RATE_LIMITS = {
 } as const;
 
 /**
- * Per-instance limits checked by the route handlers before any database, storage or RPC work.
- * Client-site servers share the Vercel egress IPs, hence the coarse per-IP rule; the real keys
- * are the per-launchpad server tokens.
+ * Per-process limits checked by the route handlers before any database, storage or RPC work.
+ * The callers are client-site Workers, and every Cloudflare Worker (any customer's) reaches this
+ * app with the same `CF-Connecting-IP` (2a06:98c0:3600::103): the per-launchpad server token is
+ * the real key. A request with a valid token is limited per launchpad only, never per IP, so no
+ * other Worker can spend a site's budget; the per-IP rule only bounds requests without a valid
+ * token (refused anyway).
  */
 export const UPLOAD_PRE_LIMITS = {
-  /** Requests per client IP, both routes together (valid or not). */
+  /** Requests without a valid server token per client IP, both routes together. */
   ip: { limit: 600, windowMs: 60_000 },
   /** Ticket requests per launchpad server token (retries and refusals included). */
   serverIssue: { limit: 240, windowMs: 10 * 60_000 },
-  /** `complete` calls per launchpad server token, across uploads. */
+  /** `complete` calls per launchpad server token, across uploads (refusals included). */
   serverComplete: { limit: 600, windowMs: 10 * 60_000 },
 } as const;
 

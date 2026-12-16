@@ -19,6 +19,7 @@ const HOST_ENV = {
   ANTHROPIC_API_KEY: 'sk-ant-api03-REAL-HOST-KEY-000000',
   SUPABASE_SERVICE_ROLE_KEY: 'supabase-service-role-host-value',
   VERCEL_TOKEN: 'vercelHostToken12345678',
+  FORGE_CF_API_TOKEN: 'cfHostApiToken_0123456789abcdefghijklmn',
   GITHUB_APP_PRIVATE_KEY: '-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----',
 };
 
@@ -110,6 +111,7 @@ describe('runInSandbox (network none)', () => {
       expect(call.env.ANTHROPIC_API_KEY).toBeUndefined();
       expect(call.env.SUPABASE_SERVICE_ROLE_KEY).toBeUndefined();
       expect(call.env.VERCEL_TOKEN).toBeUndefined();
+      expect(call.env.FORGE_CF_API_TOKEN).toBeUndefined();
       expect(call.env.GITHUB_APP_PRIVATE_KEY).toBeUndefined();
       const joined = call.args.join(' ');
       for (const value of Object.values(HOST_ENV).slice(3)) expect(joined).not.toContain(value);
@@ -195,6 +197,20 @@ describe('runInSandbox (network none)', () => {
     );
     expect(result.stdout).toBe(`token=${REDACTED} key=${REDACTED}\n`);
     expect(result.stderr).toBe(REDACTED);
+  });
+
+  it('never lets the Cloudflare API token in, and redacts it from the output', async () => {
+    const token = HOST_ENV.FORGE_CF_API_TOKEN;
+    const { docker, runner } = setup({ stdout: `cf=${token}\n`, stderr: `x ${token} y` });
+    const result = await runner.run(options());
+    expect(result.stdout).toBe(`cf=${REDACTED}\n`);
+    expect(result.stderr).toBe(`x ${REDACTED} y`);
+    for (const call of docker.calls) expect(call.args.join(' ')).not.toContain(token);
+    // By value, under any name or in a command; by name, whatever the value.
+    await expectError(runner.run(options({ env: { SITE_NOTE: `a${token}b` } })), 'unsafe_option');
+    await expectError(runner.run(options({ command: ['echo', token] })), 'unsafe_option');
+    await expectError(runner.run(options({ env: { FORGE_CF_API_TOKEN: 'x' } })), 'unsafe_option');
+    await expectError(runner.run(options({ env: { CLOUDFLARE_API_TOKEN: 'x' } })), 'unsafe_option');
   });
 
   it('turns a docker create failure into an error, redacted', async () => {

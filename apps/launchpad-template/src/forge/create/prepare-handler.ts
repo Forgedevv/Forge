@@ -41,7 +41,10 @@ import { canonicalAddress } from '../tx/programs';
  *
  * Invalid requests are refused before they use a creation slot: the creation limit only counts
  * requests that passed every check (a visitor fixing a typo is not locked out), while the coarse
- * request limit, taken before the body is read, still bounds any flood.
+ * request limit, taken before the body is read, still bounds any flood. The client IP comes from
+ * `clientIp` (`cf-connecting-ip` only on Cloudflare Workers). These per-IP limits live in memory
+ * and are best effort (per instance, per Workers isolate); FORGE enforces the real limits behind
+ * this route, keyed by the site's server token (`server-guards.ts`).
  *
  * Rebuild (`{ rebuild: { mint, token, firstBuyLamports }, userWallet }`): the same launch (same
  * mint, image and metadata, nothing uploaded again) built again with a fresh blockhash and the

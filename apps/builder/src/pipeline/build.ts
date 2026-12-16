@@ -11,6 +11,8 @@ import {
   modifyTaskPrompt,
 } from '../prompts/index.js';
 import { runAgent } from './agent.js';
+import { assertCloudflarePackagingOf } from './cloudflare-packaging.js';
+import { publishCloudflarePreview } from './cloudflare-preview.js';
 import {
   guard,
   jobBranch,
@@ -20,11 +22,13 @@ import {
   recordVercelProject,
   safeAlert,
   say,
+  siteHostingOf,
   syncProjectEnv,
+  vercelOf,
   type LaunchpadContext,
   type PipelineDeps,
 } from './context.js';
-import { PipelineError, PolicyViolationError, SiteBuildError } from './errors.js';
+import { logTail, PipelineError, PolicyViolationError, SiteBuildError } from './errors.js';
 import { gateTree } from './gate.js';
 import { STEP_EVENTS } from './messages.js';
 import type { RepoSnapshot } from './repo-snapshot.js';
@@ -60,6 +64,11 @@ import {
  *   -> commit of the scanned bytes to forge/<jobId>
  *   -> env sync + explicit Vercel preview deployment -> preview_url (a preview Vercel published in
  *      production is taken back instead: placeholder in production again, else project paused)
+ *
+ * With Cloudflare hosting (`siteHosting: 'cloudflare'`), no Vercel project: the local build is the
+ * static export (`out/`), the visual review serves that export, and the preview is a Worker of
+ * its own, `pv-<slug>-<random>`, packaged from the committed bytes in a fresh folder and probed
+ * over HTTPS before its URL is returned (cloudflare-preview.ts). It can never serve production.
  *
  * Re-run safe: every external call is idempotent (existing repo/project reused, env upserted,
  * branch mirrored to the new result, one deployment per commit), and each attempt starts from a
@@ -141,17 +150,6 @@ export function allowedImageUrls(
     ...(ok(urls.logoUrl) ? { logoUrl: urls.logoUrl } : {}),
     ...(ok(urls.coinImageUrl) ? { coinImageUrl: urls.coinImageUrl } : {}),
   };
-}
-
-/** Last lines of the build logs, for `jobs.error` (already redacted by the sandbox). */
-function logTail(logs: string, lines = 6): string {
-  return logs
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(-lines)
-    .join(' | ')
-    .slice(0, 300);
 }
 
 /** Runs the agent and gates its result. Returns the scanned files to commit. */
@@ -270,7 +268,11 @@ async function codeAndCheck(
         return deps.runner.run(options);
       },
     };
-    const built = await deps.buildSite(guardedRunner, workdir, { jobId: job.id, signal });
+    const built = await deps.buildSite(guardedRunner, workdir, {
+      jobId: job.id,
+      signal,
+      ...(siteHostingOf(deps) === 'cloudflare' ? { siteTarget: 'cloudflare' as const } : {}),
+    });
     guard(signal);
     if (!built.ok) throw new SiteBuildError(built.failedStep, logTail(built.logs));
 
@@ -364,18 +366,27 @@ export async function runBuildStep(
   }
 
   // Vercel project before anything is pushed: git-triggered deployments are off and verified.
-  guard(signal);
-  const { project } = await deps.vercel.ensureProject({ slug: spec.slug });
-  if (!project.gitDeploymentsDisabled) {
-    throw new PipelineError('git-triggered deployments are not disabled on the Vercel project');
-  }
-  if (launchpad.vercel_project_id !== project.id) {
+  // Cloudflare: nothing to create before the push (the preview Worker comes after the commit).
+  const cloudflare = siteHostingOf(deps) === 'cloudflare';
+  let project: { id: string; name: string } | null = null;
+  if (!cloudflare) {
     guard(signal);
-    await recordVercelProject(deps.store, launchpad, project.id);
+    const ensured = (await vercelOf(deps).ensureProject({ slug: spec.slug })).project;
+    if (!ensured.gitDeploymentsDisabled) {
+      throw new PipelineError('git-triggered deployments are not disabled on the Vercel project');
+    }
+    if (launchpad.vercel_project_id !== ensured.id) {
+      guard(signal);
+      await recordVercelProject(deps.store, launchpad, ensured.id);
+    }
+    project = ensured;
   }
 
   // Job folder, agent, scan, local build.
   const snapshot = await deps.repoSource.snapshot(repo.name, repo.defaultBranch);
+  // Cloudflare: a repository from before the Cloudflare packaging (an old modification target,
+  // or a template repository not prepared again) is refused before the agent runs.
+  if (cloudflare) assertCloudflarePackagingOf(snapshot.files);
   const baseline = prepareBaseline(kind, snapshot, lp);
   const files = await codeAndCheck(deps, job, jobCtx, kind, lp, baseline, stepStartedAt);
 
@@ -420,10 +431,20 @@ export async function runBuildStep(
     'job branch updated',
   );
 
+  if (cloudflare || project === null) {
+    const previewUrl = await publishCloudflarePreview(deps, job, jobCtx, lp, {
+      files,
+      commitSha: commit.commitSha,
+      poolKeys: poolConfigKeys(baseline.onchain),
+    });
+    return { patch: { preview_url: previewUrl } };
+  }
+
   // Preview deployment, created explicitly (git deployments are off).
+  const vercel = vercelOf(deps);
   await syncProjectEnv(deps, signal, project.id, spec.slug, poolConfigKeys(baseline.onchain));
   guard(signal);
-  const deployment = await deps.vercel.createDeployment({
+  const deployment = await vercel.createDeployment({
     project: { id: project.id, name: project.name },
     repo: repo.name,
     ref: branch,
@@ -435,14 +456,14 @@ export async function runBuildStep(
   if (deployment.target !== 'preview') {
     return containPublicPreview(deps, job, lp, project, deployment, 'target');
   }
-  const ready = await deps.vercel.waitForDeployment(deployment.id, {
+  const ready = await vercel.waitForDeployment(deployment.id, {
     timeoutMs: deps.config.deploymentTimeoutMs,
   });
   if (ready.target !== 'preview') {
     return containPublicPreview(deps, job, lp, project, ready, 'target');
   }
   // The target field alone is not trusted: the project itself must not serve the preview.
-  const after = await deps.vercel.getProject(project.id);
+  const after = await vercel.getProject(project.id);
   if (!after) throw new PipelineError('the Vercel project disappeared during the build');
   if (after.productionDeploymentId === ready.id) {
     return containPublicPreview(deps, job, lp, project, ready, 'production');
@@ -483,10 +504,11 @@ async function containPublicPreview(
 ): Promise<never> {
   const problems: string[] = [];
   const errorName = (err: unknown) => (err instanceof Error ? err.name : 'error');
+  const vercel = vercelOf(deps);
   let canceled = false;
   if (!FINAL_DEPLOYMENT_STATES.has(deployment.readyState)) {
     try {
-      await deps.vercel.cancelDeployment(deployment.id);
+      await vercel.cancelDeployment(deployment.id);
       canceled = true;
     } catch (err) {
       problems.push(`cancel: ${errorName(err)}`);
@@ -494,8 +516,8 @@ async function containPublicPreview(
   }
   let contained: 'placeholder' | 'paused' | 'none' = 'none';
   try {
-    const restored = await deps.vercel.restorePlaceholder(project.id);
-    const check = await deps.vercel.getProject(project.id);
+    const restored = await vercel.restorePlaceholder(project.id);
+    const check = await vercel.getProject(project.id);
     if (
       check?.productionDeploymentId === restored.deploymentId &&
       restored.deploymentId !== deployment.id
@@ -509,7 +531,7 @@ async function containPublicPreview(
   }
   if (contained === 'none') {
     try {
-      await deps.vercel.pauseProject(project.id);
+      await vercel.pauseProject(project.id);
       contained = 'paused';
     } catch (err) {
       problems.push(`pause: ${errorName(err)}`);

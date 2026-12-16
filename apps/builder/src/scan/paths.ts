@@ -63,7 +63,32 @@ const SRC_ZONES = ['src/theme/', 'src/content/', 'src/components/', 'src/pages/'
 
 /** Basenames (lowercase) that change build, resolution or runtime behavior. Never allowed, even in a free zone. */
 const SPECIAL_BASENAME_RE =
-  /^(?:package\.json|tsconfig(?:\..*)?\.json|jsconfig(?:\..*)?\.json|babel\.config\..*|(?:_)?middleware\..*|instrumentation(?:-client)?\..*|vercel\.json|postcss\.config\..*|tailwind\.config\..*|webpack\.config\..*|turbo\.json|\.npmrc|\.yarnrc.*|\.env.*|\.babelrc.*)$/;
+  /^(?:package\.json|tsconfig(?:\..*)?\.json|jsconfig(?:\..*)?\.json|babel\.config\..*|(?:_)?middleware\..*|instrumentation(?:-client)?\..*|vercel\.json|wrangler\.(?:toml|json|jsonc)|open-next\.config\..*|_headers|_redirects|_routes\.json|_worker\..*|\.assetsignore|\.dev\.vars.*|postcss\.config\..*|tailwind\.config\..*|webpack\.config\..*|turbo\.json|\.npmrc|\.yarnrc.*|\.env.*|\.babelrc.*)$/;
+
+/**
+ * Files and folders of a hosting platform, wherever they are: Cloudflare Workers and wrangler
+ * (`wrangler.toml|json|jsonc`, `.dev.vars*`, `.wrangler/`), OpenNext (`open-next.config.*`,
+ * `.open-next/`), the static assets configuration Cloudflare and Pages read (`_headers`,
+ * `_redirects`, `_routes.json`, `_worker.*`, `.assetsignore`) and Vercel (`vercel.json`,
+ * `.vercel/`). The builder writes the hosting configuration of a site itself (its headers go in
+ * the version metadata, never in a file of the build): an agent file of this kind is refused with
+ * its own rule, before any zone check, so the reason is clear. `SPECIAL_BASENAME_RE` lists the
+ * same names (defence in depth).
+ */
+const HOSTING_BASENAME_RE =
+  /^(?:wrangler\.(?:toml|json|jsonc)|open-next\.config\..*|_headers|_redirects|_routes\.json|_worker\..*|\.assetsignore|\.dev\.vars.*|vercel\.json)$/;
+const HOSTING_FOLDERS = new Set(['.wrangler', '.open-next', '.vercel']);
+
+function hostingFileReason(segments: readonly string[]): string | null {
+  const base = segments[segments.length - 1] ?? '';
+  if (HOSTING_BASENAME_RE.test(base)) {
+    return `hosting configuration file "${base}" is not allowed (the builder writes the hosting configuration)`;
+  }
+  const folder = segments.slice(0, -1).find((s) => HOSTING_FOLDERS.has(s));
+  return folder === undefined
+    ? null
+    : `hosting folder "${folder}/" is not allowed (build output of a hosting tool)`;
+}
 
 export function extensionOf(path: string): string {
   const base = path.slice(path.lastIndexOf('/') + 1);
@@ -133,6 +158,23 @@ function lockedPageReason(lower: string): string | null {
 }
 
 /**
+ * Dynamic page routes (`[param]`, `[...rest]`, `[[...rest]]` in a file or folder name under
+ * src/pages/). A site hosted on Cloudflare is a static export, and the FORGE site Worker only
+ * answers one dynamic path itself: `/token/<id>`, with the exported shell of the coin page
+ * (`src/pages/token/[tokenId].tsx`, the only dynamic route of the template, which stays editable).
+ * Any other dynamic route would either fail the export or serve its literal `[param]` page for
+ * nothing: refused. The one route allowed is matched exactly, case included: on the Linux build
+ * `src/pages/token/[TokenID].tsx` is another route (its shell is never the one the Worker serves).
+ */
+const ALLOWED_DYNAMIC_ROUTE = 'src/pages/token/[tokenId].tsx';
+
+function dynamicRouteReason(path: string): string | null {
+  if (!path.toLowerCase().startsWith('src/pages/') || path === ALLOWED_DYNAMIC_ROUTE) return null;
+  if (!/[[\]]/.test(path.slice('src/pages/'.length))) return null;
+  return 'dynamic page routes are not allowed (the site is a static export; only /token/[tokenId] exists)';
+}
+
+/**
  * The visual library of the template: effects (`src/components/library/`) and section variants
  * (`src/components/sections/`). Sites import them; they are trusted base code, not rescanned. Some
  * check link targets passed as props (`safeHref`, `SafeLink`): an edit removing such a check would
@@ -167,6 +209,8 @@ export function classifyPath(path: string): ZoneClass {
       reason: 'patch file (patch-package / patches/)',
     };
   }
+  const hosting = hostingFileReason(segments);
+  if (hosting !== null) return { zone: 'blocked', rule: 'hosting-config', reason: hosting };
   if (lower === 'src/forge' || lower.startsWith('src/forge/')) {
     return { zone: 'blocked', rule: 'forge-locked-zone', reason: 'src/forge/ is locked' };
   }
@@ -188,6 +232,8 @@ export function classifyPath(path: string): ZoneClass {
   if (page !== null) return { zone: 'blocked', rule: 'forge-page-locked', reason: page };
   const library = lockedLibraryReason(lower);
   if (library !== null) return { zone: 'blocked', rule: 'visual-library-locked', reason: library };
+  const dynamic = dynamicRouteReason(path);
+  if (dynamic !== null) return { zone: 'blocked', rule: 'dynamic-route', reason: dynamic };
 
   const inSrcZone = SRC_ZONES.some((z) => path.startsWith(z));
   const inPublic = path.startsWith('public/');

@@ -174,7 +174,9 @@ async function fetchOffchain(
     const res = await fetchImpl(url.toString(), {
       signal: AbortSignal.timeout(OFFCHAIN_TIMEOUT_MS),
       headers: { accept: 'application/json' },
-      redirect: 'error',
+      // Never followed. `manual`, not `error`: the Cloudflare Workers runtime refuses
+      // the `error` redirect mode. A redirect answer is 3xx (or 0, opaque) and fails `res.ok`.
+      redirect: 'manual',
     });
     if (!res.ok || res.redirected) return null;
     const declared = Number(res.headers.get('content-length') ?? '0');

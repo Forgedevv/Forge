@@ -5,7 +5,7 @@ import { readR2Options } from '../config';
 import { createUploadService } from '../service';
 import { createR2Storage } from '../storage';
 import { MemoryUploadStore } from '../store';
-import { LIVE, pngBytes, sha256Hex, signedRequest } from './helpers';
+import { LIVE, pngBytes, sha256Hex, signedRequest, SITE_HOSTS } from './helpers';
 
 /*
  * Opt-in live smoke against the dev R2 bucket: FORGE_R2_SMOKE=1 plus the R2_* variables.
@@ -29,7 +29,7 @@ describeLive('live R2 smoke (dev bucket, forge-smoke/ prefix)', () => {
     const service = createUploadService({
       store,
       storage,
-      clientsDomain: 'forge-sites.app',
+      siteHosts: SITE_HOSTS,
       mintChecker: null,
       now: Date.now,
       log: () => undefined,

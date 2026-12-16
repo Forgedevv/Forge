@@ -17,12 +17,18 @@ import { toUploadHttpError, type UploadCaller, type UploadService } from './serv
  * JSON documents; the image itself goes straight to storage through the presigned URL.
  *
  * Before any database, storage or RPC work, in this order:
- *  1. a coarse per-client-IP limit (client sites share the Vercel egress IPs, hence coarse);
- *  2. the per-launchpad server token in `X-Forge-Relay-Token` (rpc/server-token.ts, secret
- *     RPC_RELAY_TOKEN_SECRET): missing or invalid is a 401, unset secret a 503 (fail closed);
- *  3. a slug in the route that is not the token's is a 403 (a uuid is checked by the service);
- *  4. per-token limits (tickets, completes), so nobody without a site's token can spend that
- *     site's quotas.
+ *  1. the per-launchpad server token in `X-Forge-Relay-Token` (rpc/server-token.ts, secret
+ *     RPC_RELAY_TOKEN_SECRET): unset secret a 503 (fail closed); missing or invalid token: a
+ *     coarse per-client-IP limit, then a 401;
+ *  2. per-token limits (tickets, completes), so nobody without a site's token can spend that
+ *     site's quotas;
+ *  3. a slug in the route that is not the token's is a 403 (a uuid is checked by the service).
+ *
+ * A request with a valid token is never limited per IP: client sites are Cloudflare Workers, and
+ * every Worker of every Cloudflare customer reaches this app with the same `CF-Connecting-IP`
+ * (2a06:98c0:3600::103). A per-IP bucket would be one bucket for every client site, which any
+ * Worker (an attacker's included) could drain with garbage requests to stop all coin creation.
+ * Garbage without a valid token only drains the per-IP bucket of requests that are refused anyway.
  */
 
 export interface UploadHandlerDeps {
@@ -105,9 +111,8 @@ export function createUploadHandlers(deps: UploadHandlerDeps = {}) {
     }
   }
 
-  /** Steps 1 to 4 of the header comment; returns the authenticated calling site. */
+  /** Steps 1 to 3 of the header comment; returns the authenticated calling site. */
   function admit(request: Request, launchpadParam: string, perToken: WindowRule, kind: string) {
-    take(`ip:${ipOf(request)}`, UPLOAD_PRE_LIMITS.ip);
     const secret = tokenSecret();
     if (secret === null || secret === 'invalid') {
       log('uploads: RPC_RELAY_TOKEN_SECRET is missing or too short, uploads are refused');
@@ -116,12 +121,15 @@ export function createUploadHandlers(deps: UploadHandlerDeps = {}) {
     const token = request.headers.get(RELAY_TOKEN_HEADER)?.trim();
     const slug = token ? verifyRelayToken(secret, token) : null;
     if (slug === null) {
+      // Only callers without a valid token draw from the per-IP bucket (shared Worker IP).
+      take(`ip:${ipOf(request)}`, UPLOAD_PRE_LIMITS.ip);
       throw new UploadHttpError(
         401,
         'SERVER_TOKEN_REQUIRED',
         'A valid launchpad server token is required.',
       );
     }
+    take(`server-${kind}:${slug}`, perToken);
     if (SLUG_PARAM.test(launchpadParam) && launchpadParam !== slug) {
       throw new UploadHttpError(
         403,
@@ -129,7 +137,6 @@ export function createUploadHandlers(deps: UploadHandlerDeps = {}) {
         'This server token belongs to another launchpad.',
       );
     }
-    take(`server-${kind}:${slug}`, perToken);
     const caller: UploadCaller = { serverSlug: slug };
     return caller;
   }

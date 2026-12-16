@@ -1,7 +1,15 @@
 import { LaunchpadSpec, type JobRow, type SolanaCluster } from '@forge/shared';
 import type { Alerter } from '../alerts.js';
+import type { CloudflareClient } from '../cloudflare/client.js';
+import type { SiteProbe } from '../cloudflare/probe.js';
 import { repoNameForSlug, type GithubClient } from '../github.js';
-import type { BuildSiteOptions, BuildSiteResult, SandboxRunner } from '../sandbox/index.js';
+import type {
+  BuildSiteOptions,
+  BuildSiteResult,
+  PackageSiteOptions,
+  PackageSiteResult,
+  SandboxRunner,
+} from '../sandbox/index.js';
 import type { ChangedFile, ScanOptions, ScanResult } from '../scan/index.js';
 import type { SignerClient } from '../signer-client.js';
 import { clientProjectVars, type VercelClient } from '../vercel.js';
@@ -45,6 +53,54 @@ export type PipelineVercel = Pick<
   | 'listProductionHosts'
 >;
 
+/** Cloudflare calls the pipeline makes (cloudflare/client.ts implements them). */
+export type PipelineCloudflareClient = Pick<
+  CloudflareClient,
+  | 'listPreviewScripts'
+  | 'ensureScript'
+  | 'deleteScript'
+  | 'setSubdomain'
+  | 'uploadAssets'
+  | 'uploadVersion'
+  | 'getVersion'
+  | 'getActiveDeployment'
+  | 'deployVersion'
+  | 'attachCustomDomain'
+  | 'listCustomDomains'
+  // The cut of a launchpad disabled during a release (disable.ts `cutIfDisabledAfterDeploy`).
+  | 'uploadMaintenanceVersion'
+  | 'getSubdomain'
+  | 'listScripts'
+>;
+
+export type PackageSiteFn = (
+  runner: SandboxRunner,
+  workdir: string,
+  options: PackageSiteOptions,
+) => Promise<PackageSiteResult>;
+
+/**
+ * Cloudflare hosting of the client sites (`BUILDER_SITE_HOSTING=cloudflare`, SPEC-CLOUDFLARE
+ * design B): the API client, the sandbox packaging and the HTTPS probe.
+ */
+export interface PipelineCloudflare {
+  client: PipelineCloudflareClient;
+  /** `CF_WORKERS_SUBDOMAIN`, checked against the account at start-up. */
+  workersSubdomain: string;
+  /**
+   * Custom domains are configured (`CF_CLIENTS_ZONE_ID`, zone of `CLIENTS_DOMAIN`): a site lives at
+   * `<slug>.<clientsDomain>`, else at `lp-<slug>.<workersSubdomain>.workers.dev`.
+   */
+  customDomains: boolean;
+  packageSite: PackageSiteFn;
+  probe: SiteProbe;
+  /** Test seam: random bytes of the preview names (default `crypto.randomBytes`). */
+  randomBytes?: (n: number) => Uint8Array;
+}
+
+/** Host of the client sites (`BUILDER_SITE_HOSTING`). */
+export type SiteHosting = 'vercel' | 'cloudflare';
+
 export type PipelineSigner = Pick<SignerClient, 'createConfigs' | 'prepareLaunchCoin'>;
 
 export type ScanFn = (files: ChangedFile[], options?: ScanOptions) => ScanResult;
@@ -58,8 +114,14 @@ export type BuildSiteFn = (
 export interface PipelineConfig {
   cluster: SolanaCluster;
   /**
+   * Host of the client sites. Default `vercel` (vercel.ts, until CF-15); `cloudflare` needs
+   * `PipelineDeps.cloudflare`.
+   */
+  siteHosting?: SiteHosting;
+  /**
    * Domain of client sites (`CLIENTS_DOMAIN`): a site's host is `<slug>.<clientsDomain>` once
-   * Vercel verified it (site-host.ts), never any other name Vercel reports.
+   * Vercel verified it (site-host.ts), never any other name Vercel reports. On Cloudflare, only
+   * when custom domains are configured (`PipelineCloudflare.customDomains`).
    */
   clientsDomain: string;
   /** Public variables of every client Vercel project (`pickProjectEnv` of vercel.ts). */
@@ -72,9 +134,12 @@ export interface PipelineConfig {
   /** Owner of job folders when the builder runs as root (the sandbox writes as this uid). */
   sandboxUid?: number;
   sandboxGid?: number;
-  /** Wait for a Vercel deployment to be READY. */
+  /**
+   * Vercel: wait for a deployment to be READY. Cloudflare: the time one packaging and upload may
+   * take (the visual review keeps it free at the end of the building step).
+   */
   deploymentTimeoutMs: number;
-  /** Wait for a promotion to production to apply. */
+  /** Wait for a promotion to production to apply (Vercel). */
   promotionTimeoutMs: number;
   /**
    * Visual review of new sites (second agent pass on screenshots). Absent: off, the building step
@@ -90,7 +155,21 @@ export const PIPELINE_DEFAULTS = {
 
 export interface PipelineDeps {
   github: PipelineGithub;
-  vercel: PipelineVercel;
+  /** Vercel hosting (`siteHosting` `vercel`, the default). */
+  vercel?: PipelineVercel;
+  /** Cloudflare hosting (`siteHosting` `cloudflare`). */
+  cloudflare?: PipelineCloudflare;
+  /**
+   * The `deploys_paused` kill switch, read again right before a production deployment
+   * (Cloudflare). A read error counts as set.
+   */
+  isPaused?: () => Promise<boolean>;
+  /**
+   * The current status of a job (`jobs.status`), null when it does not exist. Read again by the
+   * Cloudflare preview before its Worker is created and before it goes public: a job that left
+   * `building` meanwhile (refunded, failed, taken over) publishes nothing. Absent: not checked.
+   */
+  jobStatus?: (jobId: string) => Promise<string | null>;
   /** Reads a repository branch into memory to prepare the job folder. */
   repoSource: RepoSource;
   runner: SandboxRunner;
@@ -105,6 +184,38 @@ export interface PipelineDeps {
   systemPrompt?: string;
   /** Clock (tests). Default `Date.now`. */
   now?: () => number;
+}
+
+/** The hosting of the client sites this pipeline publishes to. */
+export function siteHostingOf(deps: Pick<PipelineDeps, 'config'>): SiteHosting {
+  return deps.config.siteHosting ?? 'vercel';
+}
+
+/** The Vercel client; a configuration error when the pipeline has none. */
+export function vercelOf(deps: Pick<PipelineDeps, 'vercel'>): PipelineVercel {
+  if (!deps.vercel) throw new PipelineError('Vercel hosting is not configured');
+  return deps.vercel;
+}
+
+/** The Cloudflare hosting; a configuration error when the pipeline has none. */
+export function cloudflareOf(deps: Pick<PipelineDeps, 'cloudflare'>): PipelineCloudflare {
+  if (!deps.cloudflare) throw new PipelineError('Cloudflare hosting is not configured');
+  return deps.cloudflare;
+}
+
+/**
+ * Throws when `deploys_paused` is set or cannot be read (fails closed). Called right before a
+ * production deployment.
+ */
+export async function assertDeploysAllowed(deps: Pick<PipelineDeps, 'isPaused'>): Promise<void> {
+  if (!deps.isPaused) return;
+  let paused: boolean;
+  try {
+    paused = await deps.isPaused();
+  } catch {
+    throw new PipelineError('deploys_paused could not be read: nothing is deployed');
+  }
+  if (paused) throw new PipelineError('deploys_paused is set: nothing is deployed');
 }
 
 /** Branch holding the work of one job. */
@@ -182,10 +293,11 @@ export async function syncProjectEnv(
     poolKeys,
     relayTokenSecret: deps.config.rpcRelayTokenSecret,
   });
+  const vercel = vercelOf(deps);
   guard(signal);
-  await deps.vercel.setEnv(projectId, vars);
+  await vercel.setEnv(projectId, vars);
   guard(signal);
-  await deps.vercel.pruneEnv(projectId);
+  await vercel.pruneEnv(projectId);
 }
 
 /**

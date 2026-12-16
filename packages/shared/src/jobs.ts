@@ -18,7 +18,7 @@ export const JobStatus = z.enum([
   'awaiting_owner_signature',
   /** apps/web: client transaction confirmed on-chain. */
   'owner_signed',
-  /** Builder: merge to main, Vercel production deploy. */
+  /** Builder: merge to main, production release of the site. */
   'deploying',
   'live',
   /** A stage failed (see failed_stage and attempts). */

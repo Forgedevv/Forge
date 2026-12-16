@@ -21,12 +21,12 @@ A client describes their launchpad to an AI agent; the agent codes their site, F
 2. **Token check**: Hugo must hold a fixed amount of $FORGE (`FORGE_GATING_AMOUNT`, ~$100, reviewed weekly). Nothing is spent. Rechecked each time the agent is used.
 3. **Payment**: price fixed at **$33**, converted to SOL at quote time (~0.3 SOL). Quote valid for 120 seconds. Hugo signs the payment from the wallet that will receive his fees.
 4. **The agent codes the site**: GitHub repo created from the template, the agent edits the design, pages and texts. The transaction core (`@forge/core`) is locked.
-5. **Scan + preview**: security scan on our VPS, then Vercel preview deployment. Hugo approves.
+5. **Scan + preview**: security scan on our VPS, then the site is packaged and published as a preview on its own Cloudflare Worker, at an unguessable URL. Hugo approves.
 6. **Meteora configs**: the FORGE signer creates two configs:
    - **launchpad config**: `feeClaimer` = Hugo's wallet, for all coins launched on MoonPad;
    - **launchpad coin config**: `feeClaimer` = Hugo's wallet, `creatorTradingFeePercentage` = 25 (FORGE is the creator).
 7. **Launch of $MOON**: a creator wallet dedicated to MoonPad creates the pool. Hugo pays and signs his first buy in the same transaction and receives his $MOON.
-8. **Go live**: the site goes to production on Vercel, on a subdomain of the client sites domain.
+8. **Go live**: the site goes to production on its Cloudflare Worker, on a subdomain of the client sites domain (on a `workers.dev` address during the devnet beta).
 
 **Failure**: 2 attempts included. If the agent fails twice, the payment is refunded automatically.
 

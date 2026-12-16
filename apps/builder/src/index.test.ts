@@ -2,14 +2,18 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { BUILDER_CLOUDFLARE_ENV } from '@forge/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { json, stubFetch } from './http-mock.js';
 import {
   BUILDER_ADDRESSES,
   BUILDER_ENV_NAMES,
+  checkCloudflareAtStartup,
   checkStartupConfig,
   loadBuilderEnv,
+  parseBuilderArgs,
   pipelineGateway,
+  runReenableCommand,
   startBuilder,
   visualReviewSetup,
 } from './index.js';
@@ -171,6 +175,113 @@ describe('builder environment', () => {
   });
 });
 
+const CF_TOKEN = 'cfTokenSecretValue_0123456789abcdefABCDEF';
+const CF_ACCOUNT = '0123456789abcdef0123456789abcdef';
+const CF_ZONE = 'fedcba9876543210fedcba9876543210';
+const CF_ENV = {
+  BUILDER_SITE_HOSTING: 'cloudflare',
+  FORGE_CF_API_TOKEN: CF_TOKEN,
+  FORGE_CF_ACCOUNT_ID: CF_ACCOUNT,
+  CF_WORKERS_SUBDOMAIN: 'forgesites',
+};
+const cfOk = (result: unknown) => json({ success: true, errors: [], messages: [], result });
+
+/** Cloudflare routes of a start-up check (the account answers `subdomain`, the zone `zoneName`). */
+function cloudflareRoutes(subdomain = 'forgesites', zoneName = 'clients.test') {
+  return [
+    {
+      method: 'GET',
+      path: '/client/v4/user/tokens/verify',
+      handler: () => cfOk({ id: 'tok', status: 'active' }),
+    },
+    {
+      method: 'GET',
+      path: `/client/v4/accounts/${CF_ACCOUNT}/workers/subdomain`,
+      handler: () => cfOk({ subdomain }),
+    },
+    {
+      method: 'GET',
+      path: `/client/v4/zones/${CF_ZONE}`,
+      handler: () =>
+        cfOk({ id: CF_ZONE, name: zoneName, status: 'active', account: { id: CF_ACCOUNT } }),
+    },
+  ];
+}
+
+describe('Cloudflare hosting settings', () => {
+  it('are read only in Cloudflare mode, and name invalid variables without their values', () => {
+    expect(checkStartupConfig(baseEnv()).cloudflare).toBeNull();
+    expect(loadBuilderEnv(baseEnv()).BUILDER_SITE_HOSTING).toBe('vercel');
+    expect(checkStartupConfig(baseEnv(CF_ENV)).cloudflare).toEqual({
+      token: CF_TOKEN,
+      accountId: CF_ACCOUNT,
+      workersSubdomain: 'forgesites',
+      zoneId: undefined,
+      clientsDomain: 'clients.test',
+      plan: 'free',
+      compatibilityDate: '2026-10-01',
+      siteRateLimits: true,
+    });
+    const message = errorOf(() =>
+      checkStartupConfig(
+        baseEnv({ ...CF_ENV, FORGE_CF_API_TOKEN: 'leaky-short', CF_WORKERS_SUBDOMAIN: undefined }),
+      ),
+    );
+    expect(message).toBe(
+      'invalid Cloudflare environment: FORGE_CF_API_TOKEN, CF_WORKERS_SUBDOMAIN',
+    );
+    expect(message).not.toContain('leaky-short');
+    expect(errorOf(() => loadBuilderEnv(baseEnv({ BUILDER_SITE_HOSTING: 'netlify' })))).toMatch(
+      /BUILDER_SITE_HOSTING/,
+    );
+  });
+
+  it('are accepted on mainnet-beta now that the cut of disabled sites runs on Cloudflare', () => {
+    const mainnet = {
+      SOLANA_CLUSTER: 'mainnet-beta',
+      TELEGRAM_BOT_TOKEN: 'telegram-bot-token',
+      TELEGRAM_CHAT_ID: '-100123',
+    };
+    expect(() => checkStartupConfig(baseEnv(mainnet))).not.toThrow();
+    const { config, cloudflare } = checkStartupConfig(
+      baseEnv({ ...mainnet, ...CF_ENV, SOLANA_CLUSTER: 'mainnet-beta' }),
+    );
+    expect(config.SOLANA_CLUSTER).toBe('mainnet-beta');
+    expect(cloudflare?.workersSubdomain).toBe('forgesites');
+  });
+
+  it('checks the account and logs what it checked, never the token', async () => {
+    const stub = stubFetch(cloudflareRoutes());
+    const lines: Array<{ obj: object; msg: string | undefined }> = [];
+    const settings = checkStartupConfig(
+      baseEnv({ ...CF_ENV, CF_CLIENTS_ZONE_ID: CF_ZONE }),
+    ).cloudflare!;
+    await checkCloudflareAtStartup(
+      settings,
+      { info: (obj: object, msg?: string) => void lines.push({ obj, msg }) },
+      stub.fetch,
+    );
+    expect(stub.calls.map((c) => c.path)).toEqual([
+      '/client/v4/user/tokens/verify',
+      `/client/v4/accounts/${CF_ACCOUNT}/workers/subdomain`,
+      `/client/v4/zones/${CF_ZONE}`,
+    ]);
+    expect(lines).toEqual([
+      {
+        obj: {
+          tokenKind: 'user',
+          workersSubdomain: 'forgesites',
+          zone: 'clients.test',
+          zoneStatus: 'active',
+          plan: 'free',
+        },
+        msg: 'cloudflare account checked',
+      },
+    ]);
+    expect(JSON.stringify(lines)).not.toContain(CF_TOKEN);
+  });
+});
+
 describe('registry token (decision D26: @forge/core is public on npm)', () => {
   it('regression: the builder reads no GitHub Packages token and passes none to the pipeline', async () => {
     expect(BUILDER_ENV_NAMES).not.toContain('GITHUB_PACKAGES_TOKEN');
@@ -212,6 +323,8 @@ describe('.env.example', () => {
       'VERCEL_TEAM_ID',
       'NEXT_PUBLIC_FORGE_RPC_RELAY_URL',
       'R2_PUBLIC_URL',
+      ...BUILDER_CLOUDFLARE_ENV,
+      'BUILDER_SITE_HOSTING',
     ];
     for (const name of expected) expect(names.has(name), name).toBe(true);
     for (const line of lines) {
@@ -357,6 +470,8 @@ describe('builder process', () => {
       }
       expect(stub.find('POST', '/rest/v1/rpc/take_build_job').length).toBeGreaterThan(0);
       expect(builder.scheduler).toBeDefined();
+      // Vercel: no build slots (Vercel builds remotely; the jobs alone limit the sandbox).
+      expect(builder.slots).toBeUndefined();
       // Disabled launchpads are swept at startup.
       for (let i = 0; i < 100 && stub.find('GET', '/rest/v1/launchpads').length === 0; i++) {
         await new Promise((r) => setTimeout(r, 10));
@@ -464,6 +579,154 @@ describe('builder process', () => {
       }),
     ).rejects.toThrow(/TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID required on mainnet-beta/);
     expect(docker.calls).toEqual([]);
+  });
+
+  it('in Cloudflare mode, refuses to start when the account does not match, before anything runs', async () => {
+    jobsRoot = await mkdtemp(path.join(tmpdir(), 'forge-builder-start-'));
+    for (const [over, routes, expected] of [
+      [{}, cloudflareRoutes('alibenyezza1994'), /CF_WORKERS_SUBDOMAIN does not match/],
+      [
+        { CF_CLIENTS_ZONE_ID: CF_ZONE },
+        cloudflareRoutes('forgesites', 'other.app'),
+        /is not CLIENTS_DOMAIN/,
+      ],
+    ] as const) {
+      const stub = stubFetch([
+        { method: 'GET', path: '/v1/health', handler: () => json({ ok: true, cluster: 'devnet' }) },
+        ...routes,
+      ]);
+      vi.stubGlobal('fetch', stub.fetch);
+      const docker = fakeDocker();
+      const p = startBuilder({
+        env: { ...sandboxEnv(jobsRoot), ...CF_ENV, ...over },
+        logger: silentLogger(),
+        handleSignals: false,
+        spawn: docker.spawn,
+        gatewayPort: 0,
+      });
+      await expect(p).rejects.toThrow(expected);
+      const message = await p.catch((e: unknown) => String(e));
+      expect(message).not.toContain(CF_TOKEN);
+      expect(message).not.toContain('alibenyezza1994');
+      // Nothing else ran: no sandbox cleanup, no database call.
+      expect(docker.calls).toEqual([]);
+      expect(stub.calls.some((c) => c.path.startsWith('/rest/'))).toBe(false);
+    }
+  });
+
+  it('in Cloudflare mode, starts without any Vercel setting, cuts disabled sites at once, shares build slots', async () => {
+    jobsRoot = await mkdtemp(path.join(tmpdir(), 'forge-builder-start-'));
+    const stub = stubFetch([
+      { method: 'POST', path: '/rest/v1/rpc/fail_stale_jobs', handler: () => json([]) },
+      { method: 'POST', path: '/rest/v1/rpc/take_post_approval_job', handler: () => json([]) },
+      { method: 'POST', path: '/rest/v1/rpc/take_build_job', handler: () => json([]) },
+      { method: 'GET', path: '/rest/v1/flags', handler: () => json([]) },
+      { method: 'GET', path: '/rest/v1/launchpads', handler: () => json([]) },
+      { method: 'GET', path: '/rest/v1/jobs', handler: () => json([]) },
+      { method: 'GET', path: '/v1/health', handler: () => json({ ok: true, cluster: 'devnet' }) },
+      ...cloudflareRoutes(),
+    ]);
+    vi.stubGlobal('fetch', stub.fetch);
+    const warnings: string[] = [];
+    const logger = {
+      ...silentLogger(),
+      warn: (_o: object, msg?: string) => warnings.push(msg ?? ''),
+    };
+    const builder = await startBuilder({
+      env: {
+        ...sandboxEnv(jobsRoot),
+        ...CF_ENV,
+        VERCEL_TOKEN: undefined,
+        VERCEL_TEAM_ID: undefined,
+        BUILDER_CONCURRENCY: '2',
+      },
+      logger,
+      handleSignals: false,
+      spawn: fakeDocker().spawn,
+      gatewayPort: 0,
+    });
+    try {
+      // The Cloudflare upkeep runs: the cut of disabled sites at once, the preview sweep and the
+      // sleep cycle later; jobs and sleep packagings share the worker's concurrency.
+      expect(builder.scheduler).toBeDefined();
+      expect(builder.slots?.capacity).toBe(2);
+      expect(warnings.join('\n')).not.toMatch(/not ported/);
+      for (
+        let i = 0;
+        i < 100 && stub.find('POST', '/rest/v1/rpc/take_build_job').length === 0;
+        i++
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(stub.find('POST', '/rest/v1/rpc/take_build_job').length).toBeGreaterThan(0);
+      // Only the database, the signer and the Cloudflare checks: no Vercel call, no Vercel sweep.
+      const others = stub.calls.filter(
+        (c) =>
+          !c.path.startsWith('/rest/') &&
+          c.path !== '/v1/health' &&
+          !c.path.startsWith('/client/v4/'),
+      );
+      expect(others.map((c) => c.path)).toEqual([]);
+      // Disabled launchpads are swept at startup (none here: nothing to cut).
+      for (let i = 0; i < 100 && stub.find('GET', '/rest/v1/launchpads').length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(stub.find('GET', '/rest/v1/launchpads')[0]?.query.get('status')).toBe('eq.disabled');
+    } finally {
+      await builder.stop();
+    }
+  });
+
+  describe('--reenable <slug>', () => {
+    it('reads the command line', () => {
+      expect(parseBuilderArgs([])).toEqual({ kind: 'start' });
+      expect(parseBuilderArgs(['--reenable', 'moonpad'])).toEqual({
+        kind: 'reenable',
+        slug: 'moonpad',
+      });
+      for (const argv of [
+        ['--reenable'],
+        ['--reenable', 'Moon Pad'],
+        ['--reenable', 'moonpad', 'extra'],
+        ['--reenable', 'a'],
+        ['--start'],
+      ]) {
+        expect(parseBuilderArgs(argv).kind).toBe('invalid');
+      }
+    });
+
+    it('is refused with Vercel hosting, before any call', async () => {
+      const stub = stubFetch([]);
+      vi.stubGlobal('fetch', stub.fetch);
+      await expect(
+        runReenableCommand('moonpad', { env: baseEnv(), logger: silentLogger() }),
+      ).rejects.toThrow(/--reenable is for Cloudflare hosting/);
+      expect(stub.calls).toEqual([]);
+    });
+
+    it('checks the account first, never removes sandbox leftovers, and needs a known slug', async () => {
+      jobsRoot = await mkdtemp(path.join(tmpdir(), 'forge-builder-reenable-'));
+      const wrong = stubFetch(cloudflareRoutes('alibenyezza1994'));
+      vi.stubGlobal('fetch', wrong.fetch);
+      const docker = fakeDocker();
+      const env = { ...sandboxEnv(jobsRoot), ...CF_ENV, VERCEL_TOKEN: undefined };
+      await expect(
+        runReenableCommand('moonpad', { env, logger: silentLogger(), spawn: docker.spawn }),
+      ).rejects.toThrow(/CF_WORKERS_SUBDOMAIN does not match/);
+      expect(wrong.calls.some((c) => c.path.startsWith('/rest/'))).toBe(false);
+
+      const stub = stubFetch([
+        ...cloudflareRoutes(),
+        { method: 'GET', path: '/rest/v1/launchpads', handler: () => json([]) },
+      ]);
+      vi.stubGlobal('fetch', stub.fetch);
+      await expect(
+        runReenableCommand('ghostpad', { env, logger: silentLogger(), spawn: docker.spawn }),
+      ).rejects.toThrow(/no launchpad has this slug/);
+      expect(stub.find('GET', '/rest/v1/launchpads')[0]?.query.get('slug')).toBe('eq.ghostpad');
+      // The running builder's containers are not leftovers: nothing was looked up or removed.
+      expect(docker.calls).toEqual([]);
+    });
   });
 
   it('refuses to start without the sandbox gateway upstream', async () => {

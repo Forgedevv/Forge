@@ -1,5 +1,36 @@
-import { isSiteHost, isVercelAppHost } from '@forge/shared';
+import { isSiteHost, isVercelAppHost, siteCustomHost, siteWorkersDevHost } from '@forge/shared';
 import { projectNameForSlug, subdomainFor } from '../vercel.js';
+import { PipelineError } from './errors.js';
+
+/**
+ * The host of a client site on Cloudflare Workers (SPEC-CLOUDFLARE section 4), decided in advance
+ * from the slug alone, never read from a list that fills in later:
+ *
+ * - custom domains configured (`CF_CLIENTS_ZONE_ID`, zone of `CLIENTS_DOMAIN`):
+ *   `<slug>.<CLIENTS_DOMAIN>`;
+ * - otherwise (devnet): `lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev`.
+ *
+ * A `*.<our subdomain>.workers.dev` name can only be created by FORGE's account, and the name is
+ * derived from the slug, which is unique: the host can serve no other launchpad. The release
+ * records it right after the deployment and the domain setting succeed.
+ */
+export function cloudflareSiteHost(
+  slug: string,
+  config: { workersSubdomain: string; clientsDomain: string; customDomains: boolean },
+): string {
+  let host: string;
+  try {
+    host = config.customDomains
+      ? siteCustomHost(slug, config.clientsDomain)
+      : siteWorkersDevHost(slug, config.workersSubdomain);
+  } catch (err) {
+    throw new PipelineError(
+      `no valid site host for the launchpad: ${err instanceof Error ? err.message : 'invalid'}`,
+    );
+  }
+  if (!isSiteHost(host, slug)) throw new PipelineError('no valid site host for the launchpad');
+  return host;
+}
 
 /**
  * The canonical host of a released client site (`launchpads.site_host`, migration 0011), chosen

@@ -1,13 +1,25 @@
 /// <reference types="node" />
 
 /**
- * Small fetch wrapper shared by the GitHub and Vercel clients: JSON in/out (raw bytes in for file
- * uploads), per-request timeout, retries with exponential backoff on network errors, 5xx and 429
- * (honoring Retry-After and rate-limit reset headers), and typed errors. It never logs and never
- * puts a header or a request body into an error message, so credentials cannot leak through it.
+ * Small fetch wrapper shared by the GitHub, Vercel and Cloudflare clients: JSON in/out (raw bytes
+ * in for file uploads and multipart bodies), per-request timeout, retries with exponential backoff
+ * on network errors, 5xx and 429 (honoring Retry-After and rate-limit reset headers), and typed
+ * errors. It never logs and never puts a header or a request body into an error message, so
+ * credentials cannot leak through it.
+ *
+ * Services (the only hosts the builder's own API clients call): `github` (api.github.com),
+ * `vercel` (api.vercel.com, removed with CF-15) and `cloudflare` (api.cloudflare.com, called from
+ * the host only, never reachable from a sandbox).
  */
 
-export type ServiceName = 'github' | 'vercel';
+export type ServiceName = 'github' | 'vercel' | 'cloudflare';
+
+/** Class name of the errors of each service (`ServiceError.name`). */
+const ERROR_NAMES: Readonly<Record<ServiceName, string>> = {
+  github: 'GithubError',
+  vercel: 'VercelError',
+  cloudflare: 'CloudflareError',
+};
 
 export type ServiceErrorKind =
   | 'invalid_input'
@@ -36,7 +48,10 @@ export class ServiceError extends Error {
   readonly service: ServiceName;
   readonly kind: ServiceErrorKind;
   readonly status: number | undefined;
-  /** Machine code returned by the API, when there is one (Vercel `error.code`). */
+  /**
+   * Machine code returned by the API, when there is one (Vercel `error.code`, the first
+   * Cloudflare `errors[].code` as a decimal string).
+   */
   readonly apiCode: string | undefined;
   readonly retryAfterMs: number | undefined;
 
@@ -47,7 +62,7 @@ export class ServiceError extends Error {
     init: ServiceErrorInit = {},
   ) {
     super(message, init.cause === undefined ? undefined : { cause: init.cause });
-    this.name = service === 'github' ? 'GithubError' : 'VercelError';
+    this.name = ERROR_NAMES[service];
     this.service = service;
     this.kind = kind;
     this.status = init.status;
@@ -121,9 +136,15 @@ export interface RequestOptions {
   /**
    * Whether the call may be replayed after a network error or a 5xx. GET and DELETE always may;
    * for POST/PUT/PATCH set it only when replaying is harmless (content-addressed or re-checked).
-   * 429 is always retried: the request was not processed.
+   * 429 is retried unless `retryRateLimited` is false: the request was not processed.
    */
   idempotent?: boolean;
+  /**
+   * Whether a rate-limited answer (429) is waited out and replayed. Default true. A client that
+   * replays nothing but idempotent calls (Cloudflare) passes false for the others: the 429 is
+   * then thrown (`rate_limited`, with `retryAfterMs`) and the caller decides.
+   */
+  retryRateLimited?: boolean;
   /** Non-2xx statuses returned to the caller instead of thrown (for example 404 or 409). */
   allowStatus?: readonly number[];
 }
@@ -150,10 +171,34 @@ function kindForStatus(status: number): ServiceErrorKind {
   return 'unexpected';
 }
 
-/** Extracts a short human message and an optional machine code from an error body. */
+/**
+ * Extracts a short human message and an optional machine code from an error body: GitHub
+ * (`{message}`), Vercel (`{error: {code, message}}`) and Cloudflare (`{success: false, errors:
+ * [{code, message}]}`, the messages joined, the first code as a decimal string).
+ */
 export function readApiError(json: unknown): { message: string; code: string | undefined } {
   if (json && typeof json === 'object') {
     const o = json as Record<string, unknown>;
+    const errors = o['errors'];
+    if (Array.isArray(errors) && errors.length > 0) {
+      const items = errors
+        .filter((e): e is Record<string, unknown> => e !== null && typeof e === 'object')
+        .slice(0, 5);
+      const first = items[0];
+      const code = first?.['code'];
+      return {
+        message: items
+          .map((e) => (typeof e['message'] === 'string' ? e['message'] : ''))
+          .filter((m) => m !== '')
+          .join('; '),
+        code:
+          typeof code === 'number' && Number.isInteger(code)
+            ? String(code)
+            : typeof code === 'string'
+              ? code
+              : undefined,
+      };
+    }
     const err = o['error'];
     if (err && typeof err === 'object') {
       const e = err as Record<string, unknown>;
@@ -299,7 +344,8 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       }
 
       const limited = isRateLimited(res.status, res.headers);
-      const retryable = limited || (res.status >= 500 && replayable);
+      const retryable =
+        (limited && req.retryRateLimited !== false) || (res.status >= 500 && replayable);
       if (retryable && !last) {
         const serverWait = limited ? rateLimitWaitMs(res.headers, now()) : undefined;
         if (serverWait !== undefined && serverWait > maxRetryWaitMs) {

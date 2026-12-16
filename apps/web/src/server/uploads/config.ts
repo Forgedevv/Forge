@@ -1,3 +1,5 @@
+import type { SiteHostTrust } from '@forge/shared';
+import { readSiteHostTrust, SiteHostConfigError } from '../site-hosts';
 import { createRpcMintChecker } from './chain';
 import { UploadHttpError } from './contract';
 import { createUploadService, type UploadService } from './service';
@@ -10,8 +12,10 @@ import { createServiceUploadStore } from './supabase-store';
  *   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET   write access (server only)
  *   R2_PUBLIC_URL                                                      public https base of the bucket
  *   R2_ENDPOINT (optional)       S3 endpoint, default https://<account>.r2.cloudflarestorage.com
- *   CLIENTS_DOMAIN               client sites live at <slug>.<CLIENTS_DOMAIN> (optional: a
- *                                launchpad's recorded site_host is accepted without it)
+ *   CLIENTS_DOMAIN, CF_WORKERS_SUBDOMAIN, FORGE_TRUST_VERCEL_HOSTS
+ *                                which recorded site hosts are trusted as `auth.host`
+ *                                (site-hosts.ts; the upload accepts the launchpad's exact
+ *                                recorded `site_host` only, when trusted)
  *   SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY
  *   RPC_URL (optional)           enables the on-chain "mint is fresh" check
  */
@@ -24,8 +28,6 @@ export class UploadConfigError extends Error {
 }
 
 type Env = Record<string, string | undefined>;
-
-const HOSTNAME = /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
 function httpsBase(value: string | undefined): string | null {
   if (!value) return null;
@@ -68,16 +70,19 @@ export function readR2Options(env: Env): Omit<R2StorageOptions, 'fetch' | 'now' 
   };
 }
 
-export function readClientsDomain(env: Env): string | null {
-  const value = env.CLIENTS_DOMAIN?.trim().toLowerCase();
-  if (!value) return null;
-  if (!HOSTNAME.test(value)) throw new UploadConfigError(['CLIENTS_DOMAIN']);
-  return value;
+/** The trusted site hosts (site-hosts.ts); an invalid value names its variable. */
+export function readSiteHosts(env: Env): SiteHostTrust {
+  try {
+    return readSiteHostTrust(env);
+  } catch (error) {
+    if (error instanceof SiteHostConfigError) throw new UploadConfigError(error.variables);
+    throw error;
+  }
 }
 
 export function createUploadServiceFromEnv(env: Env = process.env): UploadService {
   const storage = createR2Storage(readR2Options(env));
-  const clientsDomain = readClientsDomain(env);
+  const siteHosts = readSiteHosts(env);
   const supabaseUrl = env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL;
   const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY;
   const missing: string[] = [];
@@ -88,7 +93,7 @@ export function createUploadServiceFromEnv(env: Env = process.env): UploadServic
   return createUploadService({
     store: createServiceUploadStore(supabaseUrl as string, serviceRoleKey as string),
     storage,
-    clientsDomain,
+    siteHosts,
     allowLocalHosts: env.NODE_ENV !== 'production',
     mintChecker: rpcUrl ? createRpcMintChecker({ rpcUrl }) : null,
   });

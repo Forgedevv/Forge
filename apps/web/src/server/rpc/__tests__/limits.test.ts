@@ -10,6 +10,10 @@ import {
   MAX_REQUEST_COST,
   MAX_SENDS_PER_REQUEST,
   MemoryRateLimitStore,
+  SERVER_FAIR_SHARE,
+  SERVER_OVERFLOW_SHARE,
+  SERVER_SLUG_MAX_SHARE,
+  serverShares,
   type BucketRule,
 } from '../limits';
 
@@ -108,6 +112,38 @@ describe('limits configuration', () => {
     expect(() => readLimits({ RPC_RELAY_GLOBAL_SITES_UNITS_PER_MINUTE: '-1' })).toThrow(
       'RPC_RELAY_GLOBAL_SITES_UNITS_PER_MINUTE must be a positive number',
     );
+  });
+
+  it('sizes the server tier on the server class ceiling (fair share)', () => {
+    const d = DEFAULT_LIMITS;
+    const perMinute = (r: BucketRule) => r.refillPerSecond * 60;
+    const ceiling = perMinute(d.globalServer);
+    // One launchpad: at most 10% of the class (the 1 200 asked for is capped to 900).
+    expect(perMinute(d.server)).toBeCloseTo(ceiling * SERVER_SLUG_MAX_SHARE);
+    expect(perMinute(d.server)).toBeCloseTo(900);
+    expect(perMinute(d.serverFairShare)).toBeCloseTo(ceiling * SERVER_FAIR_SHARE);
+    expect(perMinute(d.globalServerOverflow)).toBeCloseTo(ceiling * SERVER_OVERFLOW_SHARE);
+    // Flooded launchpads together keep at least half of the class free for up to 25 of them.
+    expect(SERVER_OVERFLOW_SHARE + 25 * SERVER_FAIR_SHARE).toBeLessThanOrEqual(1);
+    expect(SERVER_FAIR_SHARE).toBeLessThan(SERVER_SLUG_MAX_SHARE);
+    for (const r of [d.server, d.serverFairShare, d.globalServerOverflow]) {
+      expect(r.capacity).toBeGreaterThanOrEqual(MAX_REQUEST_COST);
+    }
+
+    // The cap follows the class ceiling; a lower per-launchpad rate is kept as it is.
+    const raised = readLimits({
+      RPC_RELAY_GLOBAL_SERVER_UNITS_PER_MINUTE: '30000',
+      RPC_RELAY_SERVER_UNITS_PER_MINUTE: '2400',
+    });
+    expect(perMinute(raised.server)).toBeCloseTo(2_400);
+    expect(perMinute(raised.serverFairShare)).toBeCloseTo(600);
+    expect(perMinute(raised.globalServerOverflow)).toBeCloseTo(15_000);
+    const capped = readLimits({ RPC_RELAY_SERVER_UNITS_PER_MINUTE: '50000' });
+    expect(perMinute(capped.server)).toBeCloseTo(900);
+    expect(serverShares(d.globalServer, { capacity: 60, refillPerSecond: 1 }).server).toEqual({
+      capacity: 60,
+      refillPerSecond: 1,
+    });
   });
 
   it('splits the global ceiling between the caller classes', () => {

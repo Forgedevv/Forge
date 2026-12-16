@@ -117,6 +117,23 @@ export interface SleepStore extends LaunchpadStore {
   hasJobActivity(launchpadId: string, sinceIso: string): Promise<boolean>;
 }
 
+/** The state of one job, as the preview sweep reads it (cloudflare/sweep.ts). */
+export interface JobState {
+  id: string;
+  status: string;
+  failedStage: string | null;
+  /** `jobs.updated_at` (for a failed job: when it failed). */
+  updatedAt: string | null;
+}
+
+/** Queries of the Cloudflare site upkeep: the `--reenable` command and the preview sweep. */
+export interface SiteUpkeepStore extends SleepStore {
+  /** The launchpad of a slug, or null. */
+  findLaunchpadBySlug(slug: string): Promise<LaunchpadRecord | null>;
+  /** States of jobs by id; an id with no job is absent from the answer. */
+  getJobStates(ids: readonly string[]): Promise<JobState[]>;
+}
+
 /** Per-job API cost, for the gateway (`jobs.api_cost_usd`). */
 export interface JobCostStore {
   getJobCost(jobId: string): Promise<number>;
@@ -176,6 +193,16 @@ export const IN_FLIGHT_JOB_STATUSES = [
 ] as const;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SLUG_RE = /^[a-z0-9-]{3,32}$/;
+/** Ids read per request by `getJobStates`. */
+const JOB_STATES_PAGE = 50;
+
+const JobStateRowSchema = z.object({
+  id: z.string().min(1),
+  status: z.string().min(1),
+  failed_stage: z.string().nullable().optional(),
+  updated_at: z.string().nullable().optional(),
+});
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
 
 function assertId(id: string, what: string): void {
@@ -206,7 +233,7 @@ export interface SupabaseStoreOptions {
 
 export function createSupabaseStore(
   opts: SupabaseStoreOptions,
-): SleepStore & JobCostStore & DailyCostSource {
+): SiteUpkeepStore & JobCostStore & DailyCostSource {
   const doFetch = opts.fetch ?? globalThis.fetch;
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const base = opts.url.replace(/\/+$/, '');
@@ -296,6 +323,52 @@ export function createSupabaseStore(
         if (statusFilter === null) throw new StoreError('update_launchpad: launchpad not found');
         throw new LaunchpadStatusChangedError();
       }
+    },
+
+    async findLaunchpadBySlug(slug) {
+      if (typeof slug !== 'string' || !SLUG_RE.test(slug)) throw new StoreError('invalid slug');
+      const found = rows(
+        'find_launchpad',
+        await request(
+          'find_launchpad',
+          'GET',
+          `launchpads?slug=eq.${slug}&select=${LAUNCHPAD_COLUMNS}&limit=2`,
+        ),
+      );
+      if (found.length > 1) throw new StoreError('find_launchpad: the slug is not unique');
+      return found[0] ?? null;
+    },
+
+    async getJobStates(ids) {
+      const wanted = [...new Set(ids)];
+      for (const id of wanted) {
+        if (typeof id !== 'string' || !UUID_RE.test(id)) throw new StoreError('invalid job id');
+      }
+      const out: JobState[] = [];
+      for (let i = 0; i < wanted.length; i += JOB_STATES_PAGE) {
+        const chunk = wanted.slice(i, i + JOB_STATES_PAGE);
+        const parsed = z
+          .array(JobStateRowSchema)
+          .safeParse(
+            await request(
+              'job_states',
+              'GET',
+              `jobs?id=in.(${chunk.join(',')})&select=id,status,failed_stage,updated_at`,
+            ),
+          );
+        if (!parsed.success) throw new StoreError('job_states: unexpected response shape');
+        for (const row of parsed.data) {
+          // Only what was asked for: an answer that widened the filter is ignored.
+          if (!chunk.includes(row.id)) continue;
+          out.push({
+            id: row.id,
+            status: row.status,
+            failedStage: row.failed_stage ?? null,
+            updatedAt: row.updated_at ?? null,
+          });
+        }
+      }
+      return out;
     },
 
     async listDormant(cutoffIso, limit, afterId) {

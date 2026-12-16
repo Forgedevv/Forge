@@ -1,6 +1,7 @@
 /// <reference types="node" />
 import { pino } from 'pino';
 import { createAlerter } from '../alerts.js';
+import type { BuildSlots } from '../build-slots.js';
 import { createSupabaseJobsDb } from '../db.js';
 import { Worker, type JobHandler, type WorkerLogger } from '../worker.js';
 import { loadWorkerEnv } from './config.js';
@@ -32,6 +33,8 @@ export interface RunWorkerOptions {
   logger?: WorkerLogger;
   /** Registers SIGTERM / SIGINT handlers. Default true. */
   handleSignals?: boolean;
+  /** Build slots shared with the site upkeep (worker.ts `WorkerOptions.slots`). */
+  slots?: BuildSlots;
 }
 
 /**
@@ -57,6 +60,7 @@ export function runWorker(opts: RunWorkerOptions): Worker {
     logger,
     alerter,
     concurrency: env.BUILDER_CONCURRENCY,
+    ...(opts.slots ? { slots: opts.slots } : {}),
     pollIntervalMs: env.BUILDER_POLL_INTERVAL_MS,
     ...(env.BUILDER_WORKER_ID ? { workerId: env.BUILDER_WORKER_ID } : {}),
   });

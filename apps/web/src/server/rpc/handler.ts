@@ -19,6 +19,7 @@ import {
   REQUEST_OVERHEAD,
   type BucketDraw,
   type CallerClass,
+  type RateDecision,
   type RelayRateLimitStore,
 } from './limits';
 import type { RelayLogger } from './log';
@@ -323,13 +324,25 @@ export function createRelayHandler(deps: RelayDeps): RelayHandler {
   /**
    * Enforced buckets drawn for `units` (all calls) and `sends` (sendTransaction calls). Browser and
    * anonymous callers share the per-IP buckets: an Origin header buys no extra budget. Every class
-   * has its own ceiling: no class can spend the budget of another.
+   * has its own ceiling: no class can spend the budget of another. A server caller draws on its
+   * fair share first (`server-fair:<slug>`, listed first so that it names the refusal), or, past
+   * it, on the overflow shared by every launchpad over its share (limits.ts, `overflow`).
    */
-  function draws(caller: CallerTier, units: number, sends: number): BucketDraw[] {
+  function draws(caller: CallerTier, units: number, sends: number, overflow = false): BucketDraw[] {
     const callerClass = classOf(caller);
-    const out: BucketDraw[] = [
-      { key: `global:${callerClass}`, cost: units, rule: classCeiling(limits, callerClass) },
-    ];
+    const out: BucketDraw[] = [];
+    if (caller.tier === 'server') {
+      out.push(
+        overflow
+          ? { key: 'global:server-overflow', cost: units, rule: limits.globalServerOverflow }
+          : { key: `server-fair:${caller.slug}`, cost: units, rule: limits.serverFairShare },
+      );
+    }
+    out.push({
+      key: `global:${callerClass}`,
+      cost: units,
+      rule: classCeiling(limits, callerClass),
+    });
     switch (caller.tier) {
       case 'browser':
       case 'anonymous':
@@ -346,6 +359,22 @@ export function createRelayHandler(deps: RelayDeps): RelayHandler {
         break;
     }
     return out;
+  }
+
+  /**
+   * Draws the enforced buckets of a request. A server caller past its fair share draws again on
+   * the shared overflow instead (all-or-nothing each time: the refused draw took nothing).
+   */
+  async function take(caller: CallerTier, units: number, sends: number): Promise<RateDecision> {
+    const decision = await limiter.take(draws(caller, units, sends));
+    if (
+      decision.allowed ||
+      caller.tier !== 'server' ||
+      decision.refusedBy !== `server-fair:${caller.slug}`
+    ) {
+      return decision;
+    }
+    return limiter.take(draws(caller, units, sends, true));
   }
 
   /** Alert-only bucket of a caller (never refuses: anyone can claim an origin). */
@@ -466,7 +495,7 @@ export function createRelayHandler(deps: RelayDeps): RelayHandler {
       const fields = tierFields(caller);
 
       // Every request costs the overhead, valid or not (garbage floods are limited too).
-      const overhead = await limiter.take(draws(caller, REQUEST_OVERHEAD, 0));
+      const overhead = await take(caller, REQUEST_OVERHEAD, 0);
       if (!overhead.allowed) {
         logger.log('warn', 'rate_limited', { ...fields, bucket: bucketName(overhead.refusedBy) });
         return json(errorResponse(null, RPC_ERRORS.rateLimited), 429, corsOrigin, {
@@ -533,7 +562,7 @@ export function createRelayHandler(deps: RelayDeps): RelayHandler {
         );
       }
 
-      const decision = await limiter.take(draws(caller, units, sends));
+      const decision = await take(caller, units, sends);
       if (decision.allowed) await meter(caller, units, fields);
       if (!decision.allowed) {
         logger.log('warn', 'rate_limited', {

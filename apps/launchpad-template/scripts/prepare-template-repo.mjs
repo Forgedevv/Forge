@@ -26,12 +26,21 @@
  * - `typescript` is added (the monorepo root provides it, a standalone repository does not);
  * - the monorepo root's `pnpm.overrides` are copied (a standalone repository is its own root, so the
  *   site installs the same patched transitive versions the template was tested with);
- * - `vercel.json` disables Git deployments, so a push to the template repository never deploys it;
+ * - `vercel.json` disables Git deployments, so a push to the template repository never deploys it
+ *   (kept while sites are still built on Vercel, removed with the Vercel host in CF-15);
  * - no `.npmrc` at all: no registry setting, no scope line and no token reach the template
  *   repository (a tracked `.npmrc` is always left out).
  *
+ * What the output must hold for FORGE to package a site for Cloudflare Workers (design B): the
+ * FORGE site Worker and its build script (`src/forge/worker/`), the build target switch
+ * (`src/forge/next-config.ts`), the `build:worker` / `build:cloudflare` scripts and the exact
+ * `esbuild` dev dependency (`CLOUDFLARE_PACKAGING`); the run fails without them. It never holds
+ * Cloudflare tooling state or local secrets (`.wrangler/`, `.dev.vars*`, a wrangler config): the
+ * Worker's metadata and bindings are always built by the FORGE builder, never read from the
+ * repository.
+ *
  * Usage:
- *   node scripts/prepare-template-repo.mjs --out <dir> --pin @forge/core=0.3.1 --pin @forge/shared=0.3.1
+ *   node scripts/prepare-template-repo.mjs --out <dir> --pin @forge/core=0.4.0 --pin @forge/shared=0.4.0
  *     [--typescript 6.0.3] [--dry-run]
  */
 import { execFileSync } from 'node:child_process';
@@ -71,6 +80,9 @@ const EXCLUDED_PATHS = new Set([
   'src/pages/library.tsx',
   'src/pages/sections.tsx',
   'src/pages/examples.tsx',
+  // Build output of the Cloudflare packaging (static export, Worker bundle).
+  'out',
+  '.forge-worker',
 ]);
 const EXCLUDED_PATTERNS = [/\.tsbuildinfo$/, /\.(test|spec)\.[cm]?[jt]sx?$/];
 const KEPT_ENV_FILE = '.env.example';
@@ -79,12 +91,15 @@ const KEPT_ENV_FILE = '.env.example';
  * Denylist that always applies, at any depth, even to a file tracked by git by mistake. The output
  * never holds an `.npmrc`.
  */
-const DENIED_DIRECTORIES = new Set(['.claude', '.state']);
+const DENIED_DIRECTORIES = new Set(['.claude', '.state', '.wrangler']);
 const DENIED_FILE_PATTERNS = [
   /^\.npmrc$/i,
   /^CLAUDE.*\.md$/i,
   /^AGENTS\.md$/i,
   /^\.env(\..*)?$/i,
+  // Cloudflare: wrangler's local secrets and config (the builder builds the Worker metadata).
+  /^\.dev\.vars(\..*)?$/i,
+  /^wrangler\.(toml|json|jsonc)$/i,
   /\.pem$/i,
   /\.key$/i,
   /^id_/i,
@@ -131,6 +146,111 @@ export const SECRET_PATTERNS = [
       /(?:aws|r2|s3)[\w-]*(?:secret|access[_-]?key)[\w-]*["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{20,}/i,
   },
 ];
+
+/**
+ * What FORGE needs in a client repository to package the site for Cloudflare Workers (design B):
+ * these files, these `package.json` scripts and an exact `esbuild` dev dependency.
+ */
+export const CLOUDFLARE_PACKAGING = Object.freeze({
+  files: Object.freeze([
+    'next.config.ts',
+    'src/forge/ip-bucket.ts',
+    'src/forge/next-config.ts',
+    'src/forge/site-runtime.ts',
+    'src/forge/worker/adapter.ts',
+    'src/forge/worker/build.mjs',
+    'src/forge/worker/index.ts',
+    'src/forge/worker/site-worker.ts',
+    'src/pages/api/coins.ts',
+    'src/pages/api/upload.ts',
+  ]),
+  scripts: Object.freeze({
+    'build:cloudflare': 'node src/forge/worker/build.mjs',
+    'build:worker': 'node src/forge/worker/build.mjs worker',
+  }),
+  devDependency: 'esbuild',
+  /**
+   * Lowest published version of each FORGE package the site Worker and the build switch work
+   * with: `@forgedevv/shared` 0.4.0 is the first release holding `site-csp.ts`
+   * (`buildSiteCsp`, `siteSecurityHeaders`, `PREVIEW_ROBOTS_HEADER`) and `site-limits.ts` (the
+   * site Worker's `SITE_RATE_LIMITS`), which the template imports; `@forgedevv/core` is released
+   * with it (same version, and it depends on that exact shared release).
+   */
+  minPackageVersions: Object.freeze({
+    '@forge/core': '0.4.0',
+    '@forge/shared': '0.4.0',
+  }),
+});
+
+/**
+ * Compares two exact versions (`x.y.z`, optionally `-prerelease`): negative when `a` is lower. A
+ * prerelease is lower than its release (`0.4.0-rc.1` < `0.4.0`); two prereleases of the same
+ * release compare as text.
+ */
+export function compareExactVersions(a, b) {
+  const parse = (v) => {
+    const match = String(v).match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+    if (!match) throw new PrepareError(`Not an exact version: ${v}.`);
+    return { parts: match.slice(1, 4).map(Number), pre: match[4] };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (x.parts[i] !== y.parts[i]) return x.parts[i] - y.parts[i];
+  }
+  if (x.pre === y.pre) return 0;
+  if (x.pre === undefined) return 1;
+  if (y.pre === undefined) return -1;
+  return x.pre < y.pre ? -1 : 1;
+}
+
+/**
+ * The version a dependency spec of a FORGE package pins (`npm:<public name>@<exact>`), or null
+ * when the spec is anything else.
+ */
+function pinnedVersionOf(name, spec) {
+  const prefix = `npm:${NPM_PACKAGES[name]}@`;
+  if (typeof spec !== 'string' || !spec.startsWith(prefix)) return null;
+  const version = spec.slice(prefix.length);
+  return EXACT_VERSION.test(version) ? version : null;
+}
+
+/** Throws unless the output can be packaged for Cloudflare (`CLOUDFLARE_PACKAGING`). */
+export function assertCloudflarePackaging(files, pkg) {
+  const present = new Set(files);
+  const missing = CLOUDFLARE_PACKAGING.files.filter((file) => !present.has(file));
+  if (missing.length > 0) {
+    throw new PrepareError(
+      `The Cloudflare packaging files are missing: ${missing.join(', ')}. Nothing was written.`,
+    );
+  }
+  for (const [name, command] of Object.entries(CLOUDFLARE_PACKAGING.scripts)) {
+    if (pkg.scripts?.[name] !== command) {
+      throw new PrepareError(`package.json must have the script ${name}: "${command}".`);
+    }
+  }
+  const esbuild = pkg.devDependencies?.[CLOUDFLARE_PACKAGING.devDependency];
+  if (typeof esbuild !== 'string' || !EXACT_VERSION.test(esbuild)) {
+    throw new PrepareError(
+      `package.json must pin ${CLOUDFLARE_PACKAGING.devDependency} to an exact version in devDependencies.`,
+    );
+  }
+  // The published package must hold what the site imports: a pin of an older release would
+  // install a @forgedevv/shared without site-csp.ts, and every client build would fail.
+  for (const [name, minimum] of Object.entries(CLOUDFLARE_PACKAGING.minPackageVersions)) {
+    const version = pinnedVersionOf(name, pkg.dependencies?.[name]);
+    if (version === null) {
+      throw new PrepareError(
+        `package.json must depend on ${name} as npm:${NPM_PACKAGES[name]}@<exact version>.`,
+      );
+    }
+    if (compareExactVersions(version, minimum) < 0) {
+      throw new PrepareError(
+        `${name} is pinned to ${version}: the Cloudflare packaging needs ${NPM_PACKAGES[name]} ${minimum} or later (publish it first, then pin it).`,
+      );
+    }
+  }
+}
 
 /** Dev dependencies that only the monorepo tests use. */
 const TEST_DEV_DEPENDENCIES = [
@@ -474,6 +594,8 @@ export function prepareTemplateRepo(options) {
     readFiles = readIndexFiles,
     // Versions of packages/core and packages/shared (tests give them for fixture folders).
     workspaceVersions = readWorkspaceVersions(sourceDir),
+    // Fixture folders of the tests are not complete sites.
+    requireCloudflarePackaging = sourceDir === SOURCE_DIR,
   } = options;
   if (options.registry !== undefined || options.scope !== undefined) {
     throw new PrepareError(REGISTRY_REMOVED);
@@ -521,6 +643,7 @@ export function prepareTemplateRepo(options) {
   if (files.some((rel) => rel.split('/').pop().toLowerCase() === '.npmrc')) {
     throw new PrepareError('An .npmrc would reach the template repository: nothing was written.');
   }
+  if (requireCloudflarePackaging) assertCloudflarePackaging(files, pkg);
 
   // Every output file is checked before anything is written.
   const findings = [];

@@ -60,5 +60,7 @@ describe('@forge/core has no import side effects', () => {
     expect(envWrites).toEqual([]);
     expect(JSON.stringify(process.env)).toBe(envBefore);
     expect(Object.getOwnPropertyNames(globalThis).sort()).toEqual(globalsBefore);
-  });
+    // The first, uncached load of the Solana and Meteora SDKs alone can pass the 5 s default on a
+    // busy machine running the other workspaces' tests.
+  }, 30_000);
 });

@@ -40,6 +40,25 @@ describe('builder system prompt', () => {
     }
   });
 
+  it('forbids hosting files and the toolchain, and says the site is a static export', () => {
+    for (const text of [
+      'wrangler.jsonc',
+      'open-next.config.*',
+      '`_headers`',
+      '`_redirects`',
+      '`.dev.vars*`',
+      '`.open-next/`',
+      'vercel.json',
+      '`scripts`',
+      '`esbuild`',
+      'exported as static files',
+      'do not add a dynamic route',
+    ]) {
+      expect(system).toContain(text);
+    }
+    expect(section('How the site is published')).toBeLessThan(section('Design brief'));
+  });
+
   it('puts the rules before the design brief', () => {
     const rules = [
       section('Zones you may change'),

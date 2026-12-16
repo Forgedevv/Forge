@@ -5,7 +5,7 @@
  * fail a call before or after its effect, to simulate errors and crashes at every step.
  */
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -27,11 +27,38 @@ import {
   type RepoInfo,
 } from '../github.js';
 import { ServiceError } from '../http.js';
-import type {
-  ResolvedSandboxConfig,
-  SandboxRunner,
-  SandboxRunOptions,
-  SandboxRunResult,
+import { buildAssetManifest, type AssetFile, type UploadedAssets } from '../cloudflare/assets.js';
+import {
+  CF_SCRIPT_NOT_FOUND,
+  SITE_PREVIEW_BINDING,
+  type CustomDomain,
+  type ScriptSubdomain,
+  type ScriptSummary,
+  type VersionInput,
+  type WorkerDeployment,
+  type WorkerVersion,
+  type WorkerVersionDetail,
+} from '../cloudflare/client.js';
+import { MAINTENANCE_WORKER } from '../cloudflare/maintenance.js';
+import {
+  assertForgeScriptName,
+  cutAnnotations,
+  isForgeScriptName,
+  isPreviewOf,
+  previewSlugOf,
+  siteSlugOf,
+  STUB_ANNOTATIONS,
+  type VersionAnnotations,
+} from '../cloudflare/names.js';
+import type { SiteProbeExpectation, SiteProbeResult } from '../cloudflare/probe.js';
+import { CLOUDFLARE_PACKAGING } from './cloudflare-packaging.js';
+import {
+  PACKAGE_SCRIPT,
+  SITE_ENV_FILE,
+  type ResolvedSandboxConfig,
+  type SandboxRunner,
+  type SandboxRunOptions,
+  type SandboxRunResult,
 } from '../sandbox/index.js';
 import { base58Encode } from '../scan/base58.js';
 import {
@@ -47,7 +74,12 @@ import {
 } from '../vercel.js';
 import type { JobContext, WorkerLogger } from '../worker.js';
 import type { AgentGateway } from './agent.js';
-import type { PipelineGithub, PipelineSigner, PipelineVercel } from './context.js';
+import type {
+  PipelineCloudflareClient,
+  PipelineGithub,
+  PipelineSigner,
+  PipelineVercel,
+} from './context.js';
 import type { RepoSnapshot, RepoSource, RepoTree, RepoTreeEntry } from './repo-snapshot.js';
 import { writeFakeCapture } from './review/test-helpers.js';
 import {
@@ -58,8 +90,9 @@ import {
   type BuilderLaunchpadStatus,
   type LaunchpadPatch,
   type LaunchpadRecord,
+  type JobState,
   type LaunchpadWriteOptions,
-  type SleepStore,
+  type SiteUpkeepStore,
 } from './store.js';
 
 // ---------------------------------------------------------------------------------------------
@@ -131,8 +164,19 @@ export function templateFiles(): Map<string, FakeFile> {
           {
             name: 'launchpad',
             private: true,
-            scripts: { build: 'next build' },
-            dependencies: { '@forge/core': '0.1.0', next: '15.5.0', react: '19.0.0' },
+            // What the Cloudflare packaging needs (pipeline/cloudflare-packaging.ts).
+            scripts: {
+              build: 'next build',
+              'build:cloudflare': 'node src/forge/worker/build.mjs',
+              'build:worker': 'node src/forge/worker/build.mjs worker',
+            },
+            dependencies: {
+              '@forge/core': 'npm:@forgedevv/core@0.4.0',
+              '@forge/shared': 'npm:@forgedevv/shared@0.4.0',
+              next: '15.5.0',
+              react: '19.0.0',
+            },
+            devDependencies: { esbuild: '0.28.2' },
           },
           null,
           2,
@@ -159,6 +203,10 @@ export function templateFiles(): Map<string, FakeFile> {
     ],
     ['next.config.ts', text('export default {};\n')],
     ['src/forge/BuyButton.tsx', text('export function BuyButton() {\n  return null;\n}\n')],
+    // The locked files of the Cloudflare packaging (the fakes never read their contents).
+    ...CLOUDFLARE_PACKAGING.files
+      .filter((file) => file !== 'next.config.ts')
+      .map((file): [string, FakeFile] => [file, text(`// ${file} (FORGE locked zone)\n`)]),
     ['src/theme/theme.css', text(':root {\n  --primary: #7c3aed;\n}\n')],
     ['src/content/index.ts', text("export const content = { title: 'Launchpad' };\n")],
     [
@@ -966,7 +1014,11 @@ export class FakeVercel extends Recorder implements PipelineVercel {
 // Sandbox
 // ---------------------------------------------------------------------------------------------
 
-export type SandboxStep = 'agent' | 'install' | 'build' | 'capture';
+export type SandboxStep =
+  'agent' | 'install' | 'build' | 'capture' | 'package-worker' | 'package-pages';
+
+/** The Worker bundle the fake packaging writes. */
+export const FAKE_WORKER_JS = 'export default { fetch() { return new Response("site"); } };\n';
 
 export type AgentBehaviour = (workdir: string, options: SandboxRunOptions) => void | Promise<void>;
 
@@ -996,6 +1048,12 @@ export class FakeRunner extends Recorder implements SandboxRunner {
   capture: (outputDir: string, options: SandboxRunOptions) => void | Promise<void> = (dir) =>
     writeFakeCapture(dir);
   captureExitCode = 0;
+  /** Cloudflare packaging (sandbox/package.ts): exit codes and a hook while each step runs. */
+  packageWorkerExitCode = 0;
+  packagePagesExitCode = 0;
+  duringPackage: ((step: 'worker' | 'pages', workdir: string) => void | Promise<void>) | undefined;
+  /** `.env.production` as each packaging step saw it (null: absent). */
+  readonly packageEnvFiles: Array<{ step: 'worker' | 'pages'; content: string | null }> = [];
   /** Agent runs after the first one (the visual review pass); unset fields fall back to `agent*`. */
   reviewAgent: AgentBehaviour | undefined;
   reviewAgentExitCode: number | undefined;
@@ -1025,6 +1083,9 @@ export class FakeRunner extends Recorder implements SandboxRunner {
   private stepOf(options: SandboxRunOptions): SandboxStep {
     if (options.image === 'review') return 'capture';
     const [bin, sub] = options.command;
+    if (bin === 'node' && sub === PACKAGE_SCRIPT) {
+      return options.command[2] === 'worker' ? 'package-worker' : 'package-pages';
+    }
     if ((bin === 'pnpm' || bin === 'npm') && (sub === 'install' || sub === 'ci')) return 'install';
     if ((bin === 'pnpm' || bin === 'npm') && sub === 'run') return 'build';
     return 'agent';
@@ -1053,10 +1114,24 @@ export class FakeRunner extends Recorder implements SandboxRunner {
         if (exitCode === 0)
           await mkdir(path.join(options.workdir, 'node_modules'), { recursive: true });
         stdout = exitCode === 0 ? 'Packages: +42' : 'ERR_PNPM_FETCH_404';
+      } else if (step === 'package-worker' || step === 'package-pages') {
+        const which = step === 'package-worker' ? 'worker' : 'pages';
+        this.packageEnvFiles.push({
+          step: which,
+          content: await readFile(path.join(options.workdir, SITE_ENV_FILE), 'utf8').catch(
+            () => null,
+          ),
+        });
+        await this.duringPackage?.(which, options.workdir);
+        exitCode = which === 'worker' ? this.packageWorkerExitCode : this.packagePagesExitCode;
+        if (exitCode === 0) await writeFakePackage(which, options.workdir);
+        stdout = exitCode === 0 ? `forge-${which} {}` : `forge-${which} failed`;
       } else {
         await this.duringBuild?.(options.workdir);
         exitCode = this.buildExitCodes.shift() ?? this.buildExitCode;
-        if (exitCode === 0) await mkdir(path.join(options.workdir, '.next'), { recursive: true });
+        // The Cloudflare check build is the static export (`out/`).
+        const output = options.env?.FORGE_SITE_TARGET === 'cloudflare' ? 'out' : '.next';
+        if (exitCode === 0) await mkdir(path.join(options.workdir, output), { recursive: true });
         stdout =
           exitCode === 0 ? 'Compiled successfully' : "Type error: Cannot find module './Hero'";
       }
@@ -1084,6 +1159,404 @@ export class FakeRunner extends Recorder implements SandboxRunner {
   stepsRun(): SandboxStep[] {
     return this.runs.map((r) => r.step);
   }
+}
+
+/** What the template's packaging script writes (`.forge-worker/worker.js`, or the export `out/`). */
+async function writeFakePackage(step: 'worker' | 'pages', workdir: string): Promise<void> {
+  const put = async (rel: string, content: string) => {
+    const target = path.join(workdir, ...rel.split('/'));
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, content);
+  };
+  if (step === 'worker') {
+    await rm(path.join(workdir, '.forge-worker'), { recursive: true, force: true });
+    await put('.forge-worker/worker.js', FAKE_WORKER_JS);
+    return;
+  }
+  await put('out/index.html', '<!doctype html><title>home</title>');
+  await put('out/404.html', '<!doctype html><title>404</title>');
+  await put('out/about.html', '<!doctype html><title>about</title>');
+  await put('out/token/[tokenId].html', '<!doctype html><title>coin</title>');
+  await put('out/_next/static/chunks/main-0a1b2c.js', 'console.log("site")');
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cloudflare
+// ---------------------------------------------------------------------------------------------
+
+export interface FakeVersion {
+  id: string;
+  annotations: VersionAnnotations;
+  /** Bindings as sent (values included: tests check them). */
+  bindings: Array<{ type: string; name: string; text?: string }>;
+  modules: Array<{ name: string; content: string }>;
+  assets: { paths: string[]; headers: string; runWorkerFirst: string[] } | null;
+}
+
+interface FakeScript {
+  name: string;
+  /** Creation time Cloudflare lists (`created_on`); undefined: not given. */
+  createdOn?: string;
+  versions: Map<string, FakeVersion>;
+  /** Newest first. */
+  deployments: WorkerDeployment[];
+  subdomain: ScriptSubdomain;
+}
+
+/**
+ * In-memory Cloudflare account: FORGE Workers, their versions and deployments, the workers.dev
+ * route of each, custom domains. It never "lists" anything a site host could be read from: the
+ * pipeline must derive it. `probe` answers like the real site would, from that state.
+ */
+export class FakeCloudflare extends Recorder implements PipelineCloudflareClient {
+  readonly workersSubdomain = 'forgesites';
+  readonly clientsDomain = 'clients.test';
+  readonly zoneId = 'f'.repeat(32);
+  /** Custom domains configured (`CF_CLIENTS_ZONE_ID`). */
+  customDomains = false;
+  readonly scripts = new Map<string, FakeScript>();
+  readonly deleted: string[] = [];
+  readonly domains: CustomDomain[] = [];
+  /** Service a re-read of a custom domain reports instead of the real one (a moved record). */
+  domainServiceOnRead: string | undefined;
+  readonly probes: SiteProbeExpectation[] = [];
+  /** Problems the next probes report, in order (then: computed from the state). */
+  probeProblems: Array<string | null> = [];
+  private seed = 0;
+  private counter = 0;
+  private readonly uploads = new Map<string, string[]>();
+
+  /** Random bytes of the preview names (deterministic in tests). */
+  randomBytes = (n: number): Uint8Array => {
+    this.seed += 1;
+    return Uint8Array.from({ length: n }, (_, i) => (i * 7 + this.seed * 13) % 256);
+  };
+
+  private script(name: string): FakeScript {
+    const s = this.scripts.get(name);
+    if (!s) {
+      throw new ServiceError('cloudflare', 'not_found', 'This Worker does not exist', {
+        status: 404,
+        apiCode: CF_SCRIPT_NOT_FOUND,
+      });
+    }
+    return s;
+  }
+
+  private newId(): string {
+    this.counter += 1;
+    return `00000000-0000-4000-8000-${String(this.counter).padStart(12, '0')}`;
+  }
+
+  private addDeployment(s: FakeScript, versionId: string, message?: string): WorkerDeployment {
+    this.counter += 1;
+    const deployment: WorkerDeployment = {
+      id: `dep-${this.counter}`,
+      createdOn: new Date(Date.UTC(2026, 10, 1, 0, 0, this.counter)).toISOString(),
+      strategy: 'percentage',
+      versions: [{ versionId, percentage: 100 }],
+      message,
+    };
+    s.deployments.unshift(deployment);
+    return deployment;
+  }
+
+  /** The version a script serves (test assertions). */
+  served(name: string): FakeVersion | undefined {
+    const s = this.scripts.get(name);
+    const id = s?.deployments[0]?.versions[0]?.versionId;
+    return id === undefined ? undefined : s!.versions.get(id);
+  }
+
+  /** Preview Workers of a launchpad (test assertions). */
+  previewsOf(slug: string): string[] {
+    return [...this.scripts.keys()].filter((n) => isPreviewOf(n, slug)).sort();
+  }
+
+  /** Every version uploaded to a script, oldest first (test assertions). */
+  versionsOf(name: string): FakeVersion[] {
+    return [...(this.scripts.get(name)?.versions.values() ?? [])];
+  }
+
+  /** A version of a FORGE job, uploaded and deployed directly (tests set up an account state). */
+  seedVersion(
+    name: string,
+    annotations: VersionAnnotations,
+    deploy = true,
+    createdOn?: string,
+  ): string {
+    if (!this.scripts.has(name)) {
+      this.scripts.set(name, {
+        name,
+        ...(createdOn !== undefined ? { createdOn } : {}),
+        versions: new Map(),
+        deployments: [],
+        subdomain: { enabled: true, previewsEnabled: false },
+      });
+    }
+    const s = this.scripts.get(name)!;
+    const id = this.newId();
+    s.versions.set(id, {
+      id,
+      annotations: { ...annotations },
+      bindings: [],
+      modules: [{ name: 'worker.js', content: FAKE_WORKER_JS }],
+      assets: null,
+    });
+    if (deploy) this.addDeployment(s, id, annotations['workers/message']);
+    return id;
+  }
+
+  listPreviewScripts(slug: string): Promise<ScriptSummary[]> {
+    return this.around('listPreviewScripts', () =>
+      this.previewsOf(slug).map((name) => ({
+        name,
+        createdOn: this.scripts.get(name)?.createdOn,
+        modifiedOn: undefined,
+      })),
+    );
+  }
+
+  /** FORGE Workers of the account (the client never returns another script). */
+  listScripts(opts: { prefix?: string } = {}): Promise<ScriptSummary[]> {
+    return this.around('listScripts', () =>
+      [...this.scripts.values()]
+        .filter(
+          (s) =>
+            isForgeScriptName(s.name) &&
+            (opts.prefix === undefined || s.name.startsWith(opts.prefix)),
+        )
+        .map((s) => ({ name: s.name, createdOn: s.createdOn, modifiedOn: undefined }))
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+    );
+  }
+
+  getSubdomain(name: string): Promise<ScriptSubdomain> {
+    return this.around('getSubdomain', () => ({ ...this.script(name).subdomain }));
+  }
+
+  /** Like the real client: the FORGE maintenance module, no binding, no asset, cut annotations. */
+  uploadMaintenanceVersion(name: string, launchpadId: string): Promise<WorkerVersion> {
+    return this.around('uploadMaintenanceVersion', () => {
+      if (siteSlugOf(name) === null) {
+        throw new ServiceError('cloudflare', 'invalid_input', 'production Worker only');
+      }
+      const s = this.script(name);
+      const id = this.newId();
+      s.versions.set(id, {
+        id,
+        annotations: cutAnnotations(launchpadId),
+        bindings: [],
+        modules: [{ name: MAINTENANCE_WORKER.name, content: String(MAINTENANCE_WORKER.content) }],
+        assets: null,
+      });
+      return { id, number: s.versions.size, startupTimeMs: 1 };
+    });
+  }
+
+  ensureScript(name: string): Promise<{ created: boolean }> {
+    return this.around('ensureScript', () => {
+      assertForgeScriptName(name);
+      if (this.scripts.has(name)) return { created: false };
+      const s: FakeScript = {
+        name,
+        versions: new Map(),
+        deployments: [],
+        subdomain: { enabled: false, previewsEnabled: false },
+      };
+      const id = this.newId();
+      s.versions.set(id, {
+        id,
+        annotations: { ...STUB_ANNOTATIONS },
+        bindings: [],
+        modules: [{ name: 'stub.js', content: 'stub' }],
+        assets: null,
+      });
+      this.scripts.set(name, s);
+      this.addDeployment(s, id);
+      return { created: true };
+    });
+  }
+
+  deleteScript(name: string): Promise<boolean> {
+    return this.around('deleteScript', () => {
+      assertForgeScriptName(name);
+      const existed = this.scripts.delete(name);
+      if (existed) this.deleted.push(name);
+      return existed;
+    });
+  }
+
+  setSubdomain(name: string, setting: { enabled: boolean }): Promise<ScriptSubdomain> {
+    return this.around('setSubdomain', () => {
+      const s = this.script(name);
+      s.subdomain = { enabled: setting.enabled, previewsEnabled: false };
+      return { ...s.subdomain };
+    });
+  }
+
+  uploadAssets(name: string, files: readonly AssetFile[]): Promise<UploadedAssets> {
+    return this.around('uploadAssets', () => {
+      this.script(name);
+      const manifest = buildAssetManifest(files);
+      this.counter += 1;
+      const jwt = `completion-jwt-${this.counter}`;
+      this.uploads.set(jwt, Object.keys(manifest.manifest).sort());
+      return { jwt, files: manifest.count, uploaded: manifest.files.size };
+    });
+  }
+
+  uploadVersion(name: string, input: VersionInput): Promise<WorkerVersion> {
+    return this.around('uploadVersion', () => {
+      const s = this.script(name);
+      const bindings: FakeVersion['bindings'] = (input.bindings ?? []).map((b) => {
+        const problem = projectEnvProblem(b.name, b.text);
+        if (problem) throw new ServiceError('cloudflare', 'invalid_input', problem);
+        return { type: b.type, name: b.name, text: b.text };
+      });
+      // Like the real client: decided by the Worker name.
+      if (previewSlugOf(name) !== null) {
+        bindings.push({ type: 'plain_text', name: SITE_PREVIEW_BINDING, text: '1' });
+      }
+      for (const rule of input.rateLimits ?? [])
+        bindings.push({ type: 'ratelimit', name: rule.binding });
+      let assets: FakeVersion['assets'] = null;
+      if (input.assets) {
+        const paths = this.uploads.get(input.assets.jwt);
+        if (!paths) throw new ServiceError('cloudflare', 'invalid_input', 'unknown assets token');
+        bindings.push({ type: 'assets', name: 'ASSETS' });
+        assets = {
+          paths,
+          headers: input.assets.config.headers,
+          runWorkerFirst: [...input.assets.config.runWorkerFirst],
+        };
+      }
+      const id = this.newId();
+      s.versions.set(id, {
+        id,
+        annotations: { ...input.annotations },
+        bindings,
+        modules: input.modules.map((m) => ({
+          name: m.name,
+          content: typeof m.content === 'string' ? m.content : Buffer.from(m.content).toString(),
+        })),
+        assets,
+      });
+      return { id, number: s.versions.size, startupTimeMs: 5 };
+    });
+  }
+
+  getVersion(name: string, versionId: string): Promise<WorkerVersionDetail> {
+    return this.around('getVersion', () => {
+      const v = this.script(name).versions.get(versionId);
+      if (!v) throw new ServiceError('cloudflare', 'not_found', 'version not found');
+      return {
+        id: v.id,
+        number: undefined,
+        annotations: {
+          message: v.annotations['workers/message'],
+          tag: v.annotations['workers/tag'],
+        },
+        bindings: v.bindings.map((b) => ({ type: b.type, name: b.name })),
+      };
+    });
+  }
+
+  getActiveDeployment(name: string): Promise<WorkerDeployment | null> {
+    return this.around('getActiveDeployment', () => {
+      const d = this.script(name).deployments[0];
+      return d ? structuredClone(d) : null;
+    });
+  }
+
+  deployVersion(
+    name: string,
+    versionId: string,
+    opts: { message?: string } = {},
+  ): Promise<WorkerDeployment> {
+    return this.around('deployVersion', () => {
+      const s = this.script(name);
+      if (!s.versions.has(versionId)) {
+        throw new ServiceError('cloudflare', 'invalid_input', 'version not found');
+      }
+      return structuredClone(this.addDeployment(s, versionId, opts.message));
+    });
+  }
+
+  attachCustomDomain(slug: string): Promise<CustomDomain> {
+    return this.around('attachCustomDomain', () => {
+      if (!this.customDomains) throw new ServiceError('cloudflare', 'invalid_input', 'no zone');
+      const hostname = `${slug}.${this.clientsDomain}`;
+      const service = `lp-${slug}`;
+      const existing = this.domains.find((d) => d.hostname === hostname);
+      if (existing) {
+        existing.service = service;
+        return { ...existing };
+      }
+      this.counter += 1;
+      const domain: CustomDomain = {
+        id: `dom-${this.counter}`,
+        hostname,
+        service,
+        zoneId: this.zoneId,
+        zoneName: this.clientsDomain,
+        environment: 'production',
+        certId: undefined,
+      };
+      this.domains.push(domain);
+      return { ...domain };
+    });
+  }
+
+  listCustomDomains(filter: { hostname?: string; service?: string } = {}): Promise<CustomDomain[]> {
+    return this.around('listCustomDomains', () =>
+      this.domains
+        .map((d) => ({ ...d, service: this.domainServiceOnRead ?? d.service }))
+        .filter(
+          (d) =>
+            (filter.hostname === undefined || d.hostname === filter.hostname) &&
+            (filter.service === undefined || d.service === filter.service),
+        ),
+    );
+  }
+
+  /** What an HTTPS probe of `exp.origin` would find, from the state of the account. */
+  private servedProblem(exp: SiteProbeExpectation): string | null {
+    const host = new URL(exp.origin).hostname;
+    const tail = `.${this.workersSubdomain}.workers.dev`;
+    let script: string | undefined;
+    if (host.endsWith(tail)) {
+      script = host.slice(0, -tail.length);
+      if (!this.scripts.get(script)?.subdomain.enabled) return '/: status 404, expected 200';
+    } else {
+      script = this.domains.find((d) => d.hostname === host)?.service;
+      if (script === undefined) return '/: fetch failed';
+    }
+    const version = this.served(script);
+    if (!version?.assets) return '/: status 503, expected 200';
+    const lines = version.assets.headers.split('\n');
+    if (!lines.includes(`  Content-Security-Policy: ${exp.csp}`)) {
+      return '/: content-security-policy differs from the expected policy';
+    }
+    if (exp.preview !== lines.includes('  X-Robots-Tag: noindex')) {
+      return '/: x-robots-tag differs';
+    }
+    const previewBinding = version.bindings.some((b) => b.name === SITE_PREVIEW_BINDING);
+    if (exp.preview !== previewBinding) return '/api/forge-probe: x-robots-tag differs';
+    if (exp.assetPath !== null && !version.assets.paths.includes(exp.assetPath)) {
+      return `${exp.assetPath}: status 404, expected 200`;
+    }
+    return null;
+  }
+
+  /** The site probe of the pipeline (`PipelineCloudflare.probe`). */
+  probe = (exp: SiteProbeExpectation): Promise<SiteProbeResult> =>
+    this.around('probe', () => {
+      this.probes.push(exp);
+      const scripted = this.probeProblems.length > 0 ? this.probeProblems.shift() : undefined;
+      const problem = scripted !== undefined ? scripted : this.servedProblem(exp);
+      return { ok: problem === null, problem, attempts: 1 };
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1147,13 +1620,15 @@ export class FakeSigner extends Recorder implements PipelineSigner {
 }
 
 export interface FakeJobActivity {
+  /** Job id (the preview sweep reads jobs by id). */
+  id?: string;
   launchpadId: string;
   status: string;
   updatedAt: string;
   failedStage?: string | null;
 }
 
-export class FakeStore extends Recorder implements SleepStore {
+export class FakeStore extends Recorder implements SiteUpkeepStore {
   readonly launchpads = new Map<string, LaunchpadRecord>();
   readonly jobs: FakeJobActivity[] = [];
 
@@ -1253,6 +1728,26 @@ export class FakeStore extends Recorder implements SleepStore {
             (j.status === 'failed' &&
               (BLOCKING_FAILED_STAGES as readonly string[]).includes(j.failedStage ?? ''))),
       ),
+    );
+  }
+
+  findLaunchpadBySlug(slug: string): Promise<LaunchpadRecord | null> {
+    return this.around('findLaunchpadBySlug', () => {
+      const lp = [...this.launchpads.values()].find((l) => l.slug === slug);
+      return lp ? structuredClone(lp) : null;
+    });
+  }
+
+  getJobStates(ids: readonly string[]): Promise<JobState[]> {
+    return this.around('getJobStates', () =>
+      this.jobs
+        .filter((j) => j.id !== undefined && ids.includes(j.id))
+        .map((j) => ({
+          id: j.id!,
+          status: j.status,
+          failedStage: j.failedStage ?? null,
+          updatedAt: j.updatedAt,
+        })),
     );
   }
 

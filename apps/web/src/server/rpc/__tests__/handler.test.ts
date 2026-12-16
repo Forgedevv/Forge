@@ -1,12 +1,18 @@
 // @vitest-environment node
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RelayConfig } from '../config';
 import { createRelayHandler, MAX_BODY_BYTES } from '../handler';
 import { DEFAULT_LIMITS, MemoryRateLimitStore, type RelayLimits } from '../limits';
 import { MemoryLogger } from '../log';
-import type { DirectorySnapshot, LaunchpadDirectory } from '../origins';
+import {
+  CachedLaunchpadDirectory,
+  type DirectorySnapshot,
+  type LaunchpadDirectory,
+} from '../origins';
 import { secretFragments } from '../redact';
 import { deriveRelayToken, RELAY_TOKEN_HEADER } from '../server-token';
+import { createSupabaseSnapshotLoader } from '../supabase-directory';
 import { createUpstream, GENESIS_HASH, type FetchLike } from '../upstream';
 import { CONFIG_POOLS_WEIGHT, CREATOR_POOLS_WEIGHT, DBC_PROGRAM_ID } from '../methods';
 import {
@@ -894,6 +900,73 @@ describe('rate limits', () => {
     expect((await viaServer(sun, '76.76.21.1')).res.status).toBe(200);
   });
 
+  it('keeps the server class fair: a few flooded launchpads never starve the others', async () => {
+    const slugs = ['flood-a', 'flood-b', 'flood-c', 'quiet'];
+    const directory: LaunchpadDirectory = {
+      snapshot: () =>
+        Promise.resolve({
+          activeSlugs: new Set(slugs),
+          sleepingSlugs: new Set<string>(),
+          siteOrigins: new Map<string, string>(),
+          previewOrigins: new Map<string, string>(),
+          loadedAt: 0,
+        }),
+    };
+    // Class ceiling 100 units; one launchpad at most 50; fair share 10; overflow 30 for all.
+    const relay = makeRelay({
+      directory,
+      limits: {
+        globalServer: rule(100),
+        server: rule(50),
+        serverFairShare: rule(10),
+        globalServerOverflow: rule(30),
+      },
+    });
+    const viaServer = (slug: string) =>
+      send(relay, call('getSlot'), {
+        origin: null,
+        token: deriveRelayToken(SECRET, slug),
+        ip: '2a06:98c0:3600::103',
+      });
+    // Each getSlot costs 2 units (overhead, then the call). The flooded sites spend their fair
+    // share, then the overflow: together never more than 3 x 10 + 30 = 60 of the 100.
+    const served: Record<string, number> = {};
+    for (const slug of ['flood-a', 'flood-b', 'flood-c']) {
+      served[slug] = 0;
+      for (let i = 0; i < 40; i++) {
+        if ((await viaServer(slug)).res.status !== 200) break;
+        served[slug] += 1;
+      }
+    }
+    expect(served).toEqual({ 'flood-a': 20, 'flood-b': 5, 'flood-c': 5 });
+    // Without the fair share, two of them (50 each) would have drained the class: the quiet
+    // site still gets its whole fair share.
+    for (let i = 0; i < 5; i++) expect((await viaServer('quiet')).res.status).toBe(200);
+    const limited = relay.logger.entries.filter((e) => e.event === 'rate_limited');
+    expect(new Set(limited.map((e) => e.fields.bucket))).toEqual(
+      new Set(['global:server-overflow']),
+    );
+    // Buckets are logged by family: never a slug in a bucket name.
+    expect(JSON.stringify(limited.map((e) => e.fields.bucket))).not.toContain('flood');
+  });
+
+  it('caps one launchpad to its share of the server class, fair share or not', async () => {
+    const relay = makeRelay({
+      limits: {
+        globalServer: rule(1_000),
+        server: rule(8),
+        serverFairShare: rule(4),
+        globalServerOverflow: rule(500),
+      },
+    });
+    const moon = deriveRelayToken(SECRET, 'moonpad');
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      statuses.push((await send(relay, call('getSlot'), { origin: null, token: moon })).res.status);
+    }
+    expect(statuses).toEqual([200, 200, 200, 200, 429]);
+  });
+
   it('gives browser and anonymous callers the same per-IP bucket', async () => {
     const relay = makeRelay({ limits: { ip: rule(6) } });
     const ip = '192.0.2.1';
@@ -970,5 +1043,146 @@ describe('rate limits', () => {
       expect((await send(relay, null, { raw: 'not json' })).res.status).toBe(400);
     }
     expect((await send(relay, null, { raw: 'not json' })).res.status).toBe(429);
+  });
+});
+
+// SPEC-CLOUDFLARE section 4.2 and 5.3, ticket CF-03: client sites served by Cloudflare Workers.
+describe('client sites on Cloudflare Workers', () => {
+  const SUB = 'forgesites';
+  const site = (slug: string, sub = SUB) => `https://lp-${slug}.${sub}.workers.dev`;
+  const PREVIEW_CF = `https://pv-moonpad-abcdefghij27.${SUB}.workers.dev`;
+  /** Every Worker of every Cloudflare customer reaches the web with this CF-Connecting-IP. */
+  const WORKER_IP = '2a06:98c0:3600::103';
+  const rule = (capacity: number, perMinute = 1) => ({ capacity, refillPerSecond: perMinute / 60 });
+
+  /** Minimal PostgREST fake: every query of a table answers its rows. */
+  function tableDb(tables: Record<string, Record<string, unknown>[]>): SupabaseClient {
+    return {
+      from(table: string) {
+        const builder = {
+          select: () => builder,
+          in: () => builder,
+          eq: () => builder,
+          not: () => builder,
+          order: () => builder,
+          limit: () => builder,
+          range: () => builder,
+          then: (resolve: (value: { data: unknown; error: null }) => void) =>
+            resolve({ data: tables[table] ?? [], error: null }),
+        };
+        return builder;
+      },
+    } as unknown as SupabaseClient;
+  }
+
+  /** The directory the relay builds from the database, trusting the Cloudflare hosts only. */
+  function cloudflareDirectory(): LaunchpadDirectory {
+    const host = (slug: string) => `lp-${slug}.${SUB}.workers.dev`;
+    const db = tableDb({
+      launchpads: [
+        { id: 'l1', slug: 'moonpad', status: 'live', site_host: host('moonpad') },
+        { id: 'l2', slug: 'sun-pad', status: 'draft', site_host: host('sun-pad') },
+        { id: 'l3', slug: 'sleepy', status: 'sleeping', site_host: host('sleepy') },
+        { id: 'l4', slug: 'cut-pad', status: 'disabled', site_host: host('cut-pad') },
+      ],
+      jobs: [{ launchpad_id: 'l1', preview_url: PREVIEW_CF }],
+    });
+    return new CachedLaunchpadDirectory(
+      createSupabaseSnapshotLoader(db, {
+        siteHosts: { clientsDomain: null, workersSubdomain: SUB, trustVercelApp: false },
+      }),
+    );
+  }
+
+  it('serves each site at its workers.dev host by the status of its launchpad', async () => {
+    const relay = makeRelay({ directory: cloudflareDirectory() });
+    const trading = [
+      call('simulateTransaction', [TX, { encoding: 'base64', sigVerify: false }], 1),
+      call('getSlot', [], 2),
+    ];
+    // Draft and live sites, and the preview awaiting approval: every method.
+    for (const origin of [site('moonpad'), site('sun-pad'), PREVIEW_CF]) {
+      const { res, json } = await send(relay, trading, { origin });
+      expect([origin, res.status]).toEqual([origin, 200]);
+      expect(res.headers.get('access-control-allow-origin')).toBe(origin);
+      expect((json as { error?: unknown }[]).every((r) => r.error === undefined)).toBe(true);
+    }
+    // Sleeping: the creator fee claim's methods only.
+    const sleeping = await send(relay, trading, { origin: site('sleepy') });
+    expect(sleeping.res.status).toBe(200);
+    expect(sleeping.res.headers.get('access-control-allow-origin')).toBe(site('sleepy'));
+    for (const answer of sleeping.json as { error?: { code: number } }[]) {
+      expect(answer.error?.code).toBe(-32601);
+    }
+    const claim = await send(relay, call('getBalance', [PK, { commitment: 'confirmed' }]), {
+      origin: site('sleepy'),
+    });
+    expect((claim.json as { error?: unknown }).error).toBeUndefined();
+    // Disabled, another subdomain, an unknown slug, another launchpad's preview: refused.
+    for (const origin of [
+      site('cut-pad'),
+      site('moonpad', 'othersub'),
+      site('ghost-pad'),
+      `https://pv-sun-pad-abcdefghij27.${SUB}.workers.dev`,
+      `https://pv-moonpad-abcdefghij27.othersub.workers.dev`,
+    ]) {
+      const { res } = await send(relay, call('getSlot'), { origin });
+      expect([origin, res.status]).toEqual([origin, 403]);
+      expect(res.headers.get('access-control-allow-origin')).toBeNull();
+    }
+  });
+
+  it('serves the server token of draft and live launchpads only', async () => {
+    const relay = makeRelay({ directory: cloudflareDirectory() });
+    const viaToken = (slug: string) =>
+      send(relay, call('getSlot'), {
+        origin: null,
+        token: deriveRelayToken(SECRET, slug),
+        ip: WORKER_IP,
+      });
+    expect((await viaToken('moonpad')).res.status).toBe(200);
+    expect((await viaToken('sun-pad')).res.status).toBe(200);
+    expect((await viaToken('sleepy')).res.status).toBe(403);
+    expect((await viaToken('cut-pad')).res.status).toBe(403);
+    expect((await viaToken('ghost-pad')).res.status).toBe(403);
+  });
+
+  it('keys Worker calls on the server token: the shared egress IP drains no site', async () => {
+    const relay = makeRelay({
+      directory: cloudflareDirectory(),
+      limits: { ip: rule(4), server: rule(4) },
+      allowAnonymous: true,
+    });
+    // Another customer's Worker (same CF-Connecting-IP) spends the address's whole budget, with
+    // or without a borrowed Origin header (2 units per getSlot).
+    expect((await send(relay, call('getSlot'), { origin: null, ip: WORKER_IP })).res.status).toBe(
+      200,
+    );
+    expect((await send(relay, call('getSlot'), { origin: null, ip: WORKER_IP })).res.status).toBe(
+      200,
+    );
+    expect((await send(relay, call('getSlot'), { origin: null, ip: WORKER_IP })).res.status).toBe(
+      429,
+    );
+    const borrowed = await send(relay, call('getSlot'), { origin: site('moonpad'), ip: WORKER_IP });
+    expect(borrowed.res.status).toBe(429);
+    // A forged token is refused outright and spends nothing of moonpad.
+    const forged = await send(relay, call('getSlot'), {
+      origin: null,
+      token: `v1.moonpad.${'0'.repeat(64)}`,
+      ip: WORKER_IP,
+    });
+    expect(forged.res.status).toBe(401);
+    // The client sites' Workers, same address: served, each launchpad on its own budget.
+    const viaToken = (slug: string) =>
+      send(relay, call('getSlot'), {
+        origin: null,
+        token: deriveRelayToken(SECRET, slug),
+        ip: WORKER_IP,
+      });
+    expect((await viaToken('moonpad')).res.status).toBe(200);
+    expect((await viaToken('moonpad')).res.status).toBe(200);
+    expect((await viaToken('moonpad')).res.status).toBe(429);
+    expect((await viaToken('sun-pad')).res.status).toBe(200);
   });
 });

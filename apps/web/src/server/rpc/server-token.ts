@@ -3,18 +3,21 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 /*
  * Server-to-server tier of the relay.
  *
- * Calls from a client site's SERVER (the template route /api/upload builds the launch transaction
- * through the relay) come from Vercel egress IPs, shared by every project: a per-IP limit is
- * meaningless there and the request carries no Origin. Such calls may present a per-launchpad
- * token in the `X-Forge-Relay-Token` header:
+ * Calls from a client site's SERVER (the site Worker's /api/upload builds the launch transaction
+ * through the relay, /api/coins reads the chain) come from Cloudflare Workers, and every Worker of
+ * every Cloudflare customer reaches this app with the same `CF-Connecting-IP`
+ * (2a06:98c0:3600::103): a per-IP limit is meaningless there (one bucket for all of them,
+ * attackers' Workers included) and the request carries no Origin. Such calls may present a
+ * per-launchpad token in the `X-Forge-Relay-Token` header, which then keys their limits instead
+ * of the IP:
  *
  *   token = "v1." + slug + "." + hex(HMAC-SHA256(RPC_RELAY_TOKEN_SECRET, "forge-rpc-relay:v1:" + slug))
  *
- * - RPC_RELAY_TOKEN_SECRET (>= 32 bytes) lives only in the FORGE web project and in the builder,
- *   one value per environment (development / preview / production).
- * - The builder derives the token of each launchpad and injects it into that client project as the
- *   server-only variable FORGE_RPC_RELAY_TOKEN (never NEXT_PUBLIC_).
- * - A client project's environment must be assumed readable (it runs generated code), so the token
+ * - RPC_RELAY_TOKEN_SECRET (>= 32 bytes) lives only in the FORGE web app and in the builder, one
+ *   value per FORGE environment (devnet, mainnet).
+ * - The builder derives the token of each launchpad and binds it to that site's Worker as the
+ *   secret FORGE_RPC_RELAY_TOKEN (never NEXT_PUBLIC_, never in a build file).
+ * - A client site's environment must be assumed readable (it runs generated code), so the token
  *   grants nothing but a higher, per-launchpad rate limit on the same method allowlist. It only
  *   works while the launchpad is active (draft or live), so disabling a site revokes it; rotating
  *   the secret revokes all tokens at once.

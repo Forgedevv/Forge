@@ -1,4 +1,4 @@
-import { Slug } from '@forge/shared';
+import { Slug, type SiteHostTrust } from '@forge/shared';
 import { buildCoinMetadata, isCoinPublic, type CoinMetaRecord } from './metadata';
 
 /*
@@ -25,7 +25,8 @@ export interface CoinMetaSource {
 export interface CoinMetaHandlerDeps {
   /** Lazily built source (a configuration error is answered with a 503). */
   source: () => CoinMetaSource;
-  clientsDomain: () => string | null;
+  /** Which recorded site hosts `external_url` may link to (site-hosts.ts). */
+  siteHosts: () => SiteHostTrust;
   now?: () => number;
   onError?: (event: string, error: unknown) => void;
 }
@@ -74,7 +75,7 @@ export function createCoinMetaHandler(
       const record = await deps.source().find(slug);
       const metadata =
         record && record.slug === slug && isCoinPublic(record)
-          ? buildCoinMetadata(record, deps.clientsDomain())
+          ? buildCoinMetadata(record, deps.siteHosts())
           : null;
       if (record && isCoinPublic(record) && !metadata) {
         deps.onError?.('unusable_spec', new Error('stored spec has no usable coin'));

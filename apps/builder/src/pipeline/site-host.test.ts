@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { chooseSiteHost, type SiteHostInput } from './site-host.js';
+import { PipelineError } from './errors.js';
+import { chooseSiteHost, cloudflareSiteHost, type SiteHostInput } from './site-host.js';
 
 const DOMAIN = 'forge-sites.app';
 const unverified = { domain: 'moonpad.forge-sites.app', verified: false };
@@ -132,5 +133,32 @@ describe('chooseSiteHost', () => {
         productionHosts: [],
       }),
     ).toBeNull();
+  });
+});
+
+describe('cloudflareSiteHost', () => {
+  const config = { workersSubdomain: 'forgesites', clientsDomain: 'clients.test' };
+
+  it('derives the host from the slug: workers.dev, or the custom domain with a zone', () => {
+    expect(cloudflareSiteHost('moonpad', { ...config, customDomains: false })).toBe(
+      'lp-moonpad.forgesites.workers.dev',
+    );
+    expect(cloudflareSiteHost('moonpad', { ...config, customDomains: true })).toBe(
+      'moonpad.clients.test',
+    );
+  });
+
+  it('refuses what could name another host', () => {
+    for (const [slug, over] of [
+      ['Moon', {}],
+      ['moon.pad', {}],
+      ['moonpad', { workersSubdomain: 'a.b' }],
+      ['moonpad', { workersSubdomain: 'xn--abc' }],
+      ['moonpad', { clientsDomain: 'workers.dev', customDomains: true }],
+    ] as const) {
+      expect(() => cloudflareSiteHost(slug, { ...config, customDomains: false, ...over })).toThrow(
+        PipelineError,
+      );
+    }
   });
 });

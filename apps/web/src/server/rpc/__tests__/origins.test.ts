@@ -1,4 +1,5 @@
 // @vitest-environment node
+import type { SiteHostTrust } from '@forge/shared';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -10,7 +11,11 @@ import {
   type LaunchpadDirectory,
   type OriginPolicy,
 } from '../origins';
-import { createSupabaseSnapshotLoader, previewOriginOf, siteOriginOf } from '../supabase-directory';
+import {
+  createSupabaseSnapshotLoader,
+  siteOriginOf,
+  trustedPreviewOrigin,
+} from '../supabase-directory';
 
 const POLICY: OriginPolicy = {
   appOrigin: 'https://forge.example',
@@ -18,6 +23,20 @@ const POLICY: OriginPolicy = {
   allowLocalhost: false,
 };
 const PREVIEW = 'https://forge-moonpad-abc123def-forge-team.vercel.app';
+/** The workers.dev subdomain of the client sites' Cloudflare account (CF_WORKERS_SUBDOMAIN). */
+const SUB = 'forgesites';
+/** Site hosts trusted during the devnet transition: Vercel only. */
+const VERCEL_ONLY: SiteHostTrust = {
+  clientsDomain: null,
+  workersSubdomain: null,
+  trustVercelApp: true,
+};
+/** Site hosts trusted on Cloudflare (mainnet: no Vercel). */
+const CLOUDFLARE: SiteHostTrust = {
+  clientsDomain: null,
+  workersSubdomain: SUB,
+  trustVercelApp: false,
+};
 
 function staticDirectory(
   slugs: string[],
@@ -581,7 +600,7 @@ describe('Supabase snapshot loader', () => {
         { launchpad_id: 'l2', preview_url: 'not a url' },
       ],
     });
-    const loaded = await createSupabaseSnapshotLoader(db)();
+    const loaded = await createSupabaseSnapshotLoader(db, { siteHosts: VERCEL_ONLY })();
     expect([...loaded.activeSlugs].sort()).toEqual(['moonpad', 'sun-pad']);
     expect([...loaded.previewOrigins]).toEqual([[PREVIEW, 'moonpad']]);
     expect([...loaded.sleepingSlugs]).toEqual([]);
@@ -623,7 +642,9 @@ describe('Supabase snapshot loader', () => {
       ],
       jobs: [],
     });
-    const loaded = await createSupabaseSnapshotLoader(db, { clientsDomain: 'forge-sites.app' })();
+    const loaded = await createSupabaseSnapshotLoader(db, {
+      siteHosts: { ...VERCEL_ONLY, clientsDomain: 'forge-sites.app' },
+    })();
     expect(Object.fromEntries(loaded.siteOrigins)).toEqual({
       'https://lp-moonpad.vercel.app': 'moonpad',
       'https://sun-pad.forge-sites.app': 'sun-pad',
@@ -645,14 +666,14 @@ describe('Supabase snapshot loader', () => {
       jobs: [],
     });
     const withDomain = await createSupabaseSnapshotLoader(db, {
-      clientsDomain: 'forge-sites.app',
+      siteHosts: { ...VERCEL_ONLY, clientsDomain: 'forge-sites.app' },
     })();
     expect(Object.fromEntries(withDomain.siteOrigins)).toEqual({
       'https://sun-pad.forge-sites.app': 'sun-pad',
       'https://lp-star-pad.vercel.app': 'star-pad',
     });
     // Without CLIENTS_DOMAIN, only the vercel.app aliases are trusted.
-    const withoutDomain = await createSupabaseSnapshotLoader(db)();
+    const withoutDomain = await createSupabaseSnapshotLoader(db, { siteHosts: VERCEL_ONLY })();
     expect([...withoutDomain.siteOrigins]).toEqual([
       ['https://lp-star-pad.vercel.app', 'star-pad'],
     ]);
@@ -667,21 +688,53 @@ describe('Supabase snapshot loader', () => {
       ],
       jobs: [],
     });
-    const loaded = await createSupabaseSnapshotLoader(db)();
+    const loaded = await createSupabaseSnapshotLoader(db, { siteHosts: VERCEL_ONLY })();
     expect([...loaded.siteOrigins]).toEqual([['https://lp-star-pad.vercel.app', 'star-pad']]);
   });
 
   it('siteOriginOf keeps site-host shaped values only', () => {
-    expect(siteOriginOf('lp-moonpad.vercel.app', 'moonpad', null)).toBe(
+    const withDomain = { ...VERCEL_ONLY, clientsDomain: 'sites.example' };
+    expect(siteOriginOf('lp-moonpad.vercel.app', 'moonpad', VERCEL_ONLY)).toBe(
       'https://lp-moonpad.vercel.app',
     );
-    expect(siteOriginOf('moonpad.sites.example', 'moonpad', 'sites.example')).toBe(
+    expect(siteOriginOf('moonpad.sites.example', 'moonpad', withDomain)).toBe(
       'https://moonpad.sites.example',
     );
-    expect(siteOriginOf('lp-moonpad.vercel.app:443', 'moonpad', null)).toBeNull();
-    expect(siteOriginOf('', 'moonpad', null)).toBeNull();
-    expect(siteOriginOf(undefined, 'moonpad', null)).toBeNull();
-    expect(siteOriginOf('other.sites.example', 'moonpad', 'sites.example')).toBeNull();
+    expect(siteOriginOf('lp-moonpad.vercel.app:443', 'moonpad', VERCEL_ONLY)).toBeNull();
+    expect(siteOriginOf('', 'moonpad', VERCEL_ONLY)).toBeNull();
+    expect(siteOriginOf(undefined, 'moonpad', VERCEL_ONLY)).toBeNull();
+    expect(siteOriginOf('other.sites.example', 'moonpad', withDomain)).toBeNull();
+    // Vercel aliases only while trusted (devnet transition, never mainnet).
+    expect(siteOriginOf('lp-moonpad.vercel.app', 'moonpad', CLOUDFLARE)).toBeNull();
+  });
+
+  it('siteOriginOf trusts exactly lp-<slug>.<CF_WORKERS_SUBDOMAIN>.workers.dev', () => {
+    expect(siteOriginOf(`lp-moonpad.${SUB}.workers.dev`, 'moonpad', CLOUDFLARE)).toBe(
+      `https://lp-moonpad.${SUB}.workers.dev`,
+    );
+    for (const siteHost of [
+      'lp-moonpad.othersub.workers.dev',
+      `lp-sun-pad.${SUB}.workers.dev`,
+      `pv-moonpad-abcdefghijkl.${SUB}.workers.dev`,
+      `moonpad.${SUB}.workers.dev`,
+      `x.lp-moonpad.${SUB}.workers.dev`,
+      `lp-moonpad.${SUB}.workers.dev.evil.com`,
+      `LP-MOONPAD.${SUB}.workers.dev`,
+      `lp-moonpad.${SUB}.workers.dev.`,
+      `lp-moonpad.xn--${SUB}.workers.dev`,
+      `${SUB}.workers.dev`,
+      'workers.dev',
+    ]) {
+      expect(siteOriginOf(siteHost, 'moonpad', CLOUDFLARE), siteHost).toBeNull();
+    }
+    // Not configured, or another subdomain configured: nothing on workers.dev is trusted.
+    expect(siteOriginOf(`lp-moonpad.${SUB}.workers.dev`, 'moonpad', VERCEL_ONLY)).toBeNull();
+    expect(
+      siteOriginOf(`lp-moonpad.${SUB}.workers.dev`, 'moonpad', {
+        ...CLOUDFLARE,
+        workersSubdomain: 'othersub',
+      }),
+    ).toBeNull();
   });
 
   it('pages through launchpads', async () => {
@@ -704,10 +757,223 @@ describe('Supabase snapshot loader', () => {
     );
   });
 
-  it('previewOriginOf keeps https origins only', () => {
-    expect(previewOriginOf('https://x.vercel.app/a?b=1')).toBe('https://x.vercel.app');
-    expect(previewOriginOf('http://x.vercel.app')).toBeNull();
-    expect(previewOriginOf(null)).toBeNull();
-    expect(previewOriginOf('::')).toBeNull();
+  it('trustedPreviewOrigin keeps https previews of the launchpad only', () => {
+    const pv = `https://pv-moonpad-abcdefghij27.${SUB}.workers.dev`;
+    expect(trustedPreviewOrigin(`${pv}/a?b=1`, 'moonpad', CLOUDFLARE)).toBe(pv);
+    for (const url of [
+      `http://pv-moonpad-abcdefghij27.${SUB}.workers.dev`,
+      `${pv}:8443`,
+      `https://user:pw@pv-moonpad-abcdefghij27.${SUB}.workers.dev`,
+      // Another launchpad's preview, another subdomain, a bad suffix, a production host.
+      `https://pv-sun-pad-abcdefghij27.${SUB}.workers.dev`,
+      'https://pv-moonpad-abcdefghij27.othersub.workers.dev',
+      `https://pv-moonpad-abcdefghij21.${SUB}.workers.dev`,
+      `https://pv-moonpad-abcdefghij2.${SUB}.workers.dev`,
+      `https://pv-moonpad-abcdefghij27x.${SUB}.workers.dev`,
+      `https://lp-moonpad.${SUB}.workers.dev`,
+      `https://x.pv-moonpad-abcdefghij27.${SUB}.workers.dev`,
+      `${pv}.evil.com`,
+      // Vercel previews: only while FORGE_TRUST_VERCEL_HOSTS is on.
+      'https://forge-moonpad-abc-team.vercel.app',
+      'https://moonpad.example.com',
+      null,
+      '::',
+    ]) {
+      expect(trustedPreviewOrigin(url, 'moonpad', CLOUDFLARE), String(url)).toBeNull();
+    }
+    expect(trustedPreviewOrigin('https://x.vercel.app/a?b=1', 'moonpad', VERCEL_ONLY)).toBe(
+      'https://x.vercel.app',
+    );
+    expect(trustedPreviewOrigin('http://x.vercel.app', 'moonpad', VERCEL_ONLY)).toBeNull();
+    expect(trustedPreviewOrigin('https://a.b.vercel.app', 'moonpad', VERCEL_ONLY)).toBeNull();
+    // Without CF_WORKERS_SUBDOMAIN no workers.dev preview is trusted.
+    expect(trustedPreviewOrigin(pv, 'moonpad', VERCEL_ONLY)).toBeNull();
+  });
+
+  // SPEC-CLOUDFLARE section 4.2 and ticket CF-03: from the rows to the relay's decision.
+  describe('client sites on Cloudflare Workers', () => {
+    const site = (slug: string, sub = SUB) => `https://lp-${slug}.${sub}.workers.dev`;
+    const preview = (slug: string, suffix = 'abcdefghij27', sub = SUB) =>
+      `https://pv-${slug}-${suffix}.${sub}.workers.dev`;
+    const POLICY_CF: OriginPolicy = { ...POLICY, clientsDomain: null };
+
+    function rows() {
+      return {
+        launchpads: [
+          { id: 'l1', slug: 'moonpad', status: 'live', site_host: `lp-moonpad.${SUB}.workers.dev` },
+          {
+            id: 'l2',
+            slug: 'sun-pad',
+            status: 'draft',
+            site_host: `lp-sun-pad.${SUB}.workers.dev`,
+          },
+          {
+            id: 'l3',
+            slug: 'sleepy-pad',
+            status: 'sleeping',
+            site_host: `lp-sleepy-pad.${SUB}.workers.dev`,
+          },
+          {
+            id: 'l4',
+            slug: 'cut-pad',
+            status: 'disabled',
+            site_host: `lp-cut-pad.${SUB}.workers.dev`,
+          },
+          // A host on another account's subdomain, another launchpad's host, a preview host.
+          {
+            id: 'l5',
+            slug: 'far-pad',
+            status: 'live',
+            site_host: 'lp-far-pad.othersub.workers.dev',
+          },
+          {
+            id: 'l6',
+            slug: 'thief-pad',
+            status: 'live',
+            site_host: `lp-moonpad.${SUB}.workers.dev`,
+          },
+          {
+            id: 'l7',
+            slug: 'pv-pad',
+            status: 'live',
+            site_host: `pv-pv-pad-abcdefghij27.${SUB}.workers.dev`,
+          },
+          // Recorded on Vercel before the move: not trusted on Cloudflare-only settings.
+          { id: 'l8', slug: 'old-pad', status: 'live', site_host: 'lp-old-pad.vercel.app' },
+        ] as Rows,
+        jobs: [
+          { launchpad_id: 'l1', preview_url: `${preview('moonpad')}/` },
+          { launchpad_id: 'l2', preview_url: preview('sun-pad', 'zzzzzzzzzzzz') },
+          // A job of sun-pad pointing at moonpad's preview name: never sun-pad's.
+          { launchpad_id: 'l2', preview_url: preview('moonpad', 'bbbbbbbbbbbb') },
+          // Sleeping and disabled launchpads get no preview.
+          { launchpad_id: 'l3', preview_url: preview('sleepy-pad') },
+          { launchpad_id: 'l4', preview_url: preview('cut-pad') },
+          // Not the shape of a preview of moonpad on our subdomain.
+          { launchpad_id: 'l1', preview_url: preview('moonpad', 'abcdefghij21') },
+          { launchpad_id: 'l1', preview_url: preview('moonpad', 'cccccccccccc', 'othersub') },
+          { launchpad_id: 'l1', preview_url: `${preview('moonpad', 'dddddddddddd')}:8443` },
+          { launchpad_id: 'l1', preview_url: site('moonpad') },
+          { launchpad_id: 'l1', preview_url: 'https://forge-moonpad-abc-team.vercel.app' },
+          {
+            launchpad_id: 'l1',
+            preview_url: preview('moonpad', 'eeeeeeeeeeee').replace('https:', 'http:'),
+          },
+        ] as Rows,
+      };
+    }
+
+    it('lists exactly the trusted hosts and previews', async () => {
+      const { db } = fakeDb(rows());
+      const loaded = await createSupabaseSnapshotLoader(db, { siteHosts: CLOUDFLARE })();
+      expect(Object.fromEntries(loaded.siteOrigins)).toEqual({
+        [site('moonpad')]: 'moonpad',
+        [site('sun-pad')]: 'sun-pad',
+        [site('sleepy-pad')]: 'sleepy-pad',
+      });
+      expect(Object.fromEntries(loaded.previewOrigins)).toEqual({
+        [preview('moonpad')]: 'moonpad',
+        [preview('sun-pad', 'zzzzzzzzzzzz')]: 'sun-pad',
+      });
+      // During the devnet transition the Vercel forms are trusted next to Cloudflare's.
+      const transition = await createSupabaseSnapshotLoader(db, {
+        siteHosts: { ...CLOUDFLARE, trustVercelApp: true },
+      })();
+      expect(transition.siteOrigins.get('https://lp-old-pad.vercel.app')).toBe('old-pad');
+      expect(transition.previewOrigins.get('https://forge-moonpad-abc-team.vercel.app')).toBe(
+        'moonpad',
+      );
+      // Without CF_WORKERS_SUBDOMAIN nothing on workers.dev is trusted.
+      const unset = await createSupabaseSnapshotLoader(db, { siteHosts: VERCEL_ONLY })();
+      expect([...unset.siteOrigins.keys()]).toEqual(['https://lp-old-pad.vercel.app']);
+      expect([...unset.previewOrigins.keys()]).toEqual([
+        'https://forge-moonpad-abc-team.vercel.app',
+      ]);
+    });
+
+    it('decides by launchpad status: draft and live everything, sleeping the claim, disabled nothing', async () => {
+      const { db } = fakeDb(rows());
+      const directory = new CachedLaunchpadDirectory(
+        createSupabaseSnapshotLoader(db, { siteHosts: CLOUDFLARE }),
+      );
+      const decide = (origin: string) => decideOrigin(origin, POLICY_CF, directory);
+      await expect(decide(site('moonpad'))).resolves.toEqual({
+        allowed: true,
+        kind: 'client',
+        origin: site('moonpad'),
+        slug: 'moonpad',
+      });
+      await expect(decide(site('sun-pad'))).resolves.toMatchObject({
+        allowed: true,
+        kind: 'client',
+        slug: 'sun-pad',
+      });
+      await expect(decide(site('sleepy-pad'))).resolves.toMatchObject({
+        allowed: true,
+        kind: 'sleeping',
+        slug: 'sleepy-pad',
+      });
+      await expect(decide(preview('moonpad'))).resolves.toMatchObject({
+        allowed: true,
+        kind: 'preview',
+        slug: 'moonpad',
+      });
+      for (const origin of [
+        site('cut-pad'),
+        site('far-pad'),
+        site('far-pad', 'othersub'),
+        site('moonpad', 'othersub'),
+        site('thief-pad'),
+        site('ghost-pad'),
+        site('pv-pad'),
+        `https://pv-pv-pad-abcdefghij27.${SUB}.workers.dev`,
+        preview('sleepy-pad'),
+        preview('cut-pad'),
+        preview('moonpad', 'bbbbbbbbbbbb'),
+        preview('moonpad', 'abcdefghij21'),
+        preview('moonpad', 'cccccccccccc', 'othersub'),
+        'https://lp-old-pad.vercel.app',
+        'https://forge-moonpad-abc-team.vercel.app',
+        site('moonpad').replace('https:', 'http:'),
+        `${site('moonpad')}:8443`,
+        `${site('moonpad')}:443`,
+        `${site('moonpad')}/`,
+        `${site('moonpad')}.`,
+        `${site('moonpad')}.evil.com`,
+        `https://x.lp-moonpad.${SUB}.workers.dev`,
+        `https://LP-MOONPAD.${SUB}.workers.dev`,
+        `https://moonpad.${SUB}.workers.dev`,
+        `https://${SUB}.workers.dev`,
+      ]) {
+        const decision = await decide(origin);
+        expect([origin, decision.allowed]).toEqual([origin, false]);
+      }
+    });
+
+    it('stops serving a preview once its job leaves preview_ready', async () => {
+      const tables = rows();
+      const { db } = fakeDb(tables);
+      let t = 0;
+      const directory = new CachedLaunchpadDirectory(
+        createSupabaseSnapshotLoader(db, { siteHosts: CLOUDFLARE }),
+        { ttlMs: 1_000, now: () => t },
+      );
+      await expect(decideOrigin(preview('moonpad'), POLICY_CF, directory)).resolves.toMatchObject({
+        allowed: true,
+        kind: 'preview',
+      });
+      // Approved: the job is no longer listed (the query only reads preview_ready jobs).
+      tables.jobs.splice(0, tables.jobs.length);
+      t += 2_500; // past the TTL and the site-host staleness: reloaded before answering
+      await expect(decideOrigin(preview('moonpad'), POLICY_CF, directory)).resolves.toEqual({
+        allowed: false,
+        reason: 'unknown',
+      });
+      // The live site keeps working.
+      await expect(decideOrigin(site('moonpad'), POLICY_CF, directory)).resolves.toMatchObject({
+        allowed: true,
+        kind: 'client',
+      });
+    });
   });
 });

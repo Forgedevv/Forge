@@ -14,9 +14,10 @@ Keep all keys in a password manager. Never paste them into a conversation with a
 
 ## 2. Hosting
 
-- [ ] Vercel: create a team, Pro plan (1 member). Create an API token (for the builder). Note the team ID.
-- [ ] Domains: buy the FORGE domain and a **separate domain** for client sites (e.g. `forgepads.xyz`). Connect the clients domain to Vercel with a wildcard `*.forgepads.xyz`.
-- [ ] Hetzner: 2 Ubuntu VPS.
+- [ ] Cloudflare: one account dedicated to the client sites, on Workers Paid before mainnet. Create the API token for the builder with the permissions listed in `docs/MAINNET.md` (`FORGE_CF_API_TOKEN`).
+- [ ] Domains: buy the FORGE domain and a **separate domain** for client sites (e.g. `forgepads.xyz`). Add the clients domain as a zone of the Cloudflare account (`CLIENTS_DOMAIN`, `CF_CLIENTS_ZONE_ID`).
+- [ ] OVH: 3 Ubuntu VPS.
+  - Web VPS (`apps/web`): Next on `127.0.0.1` only, behind a named Cloudflare tunnel. Firewall: nothing inbound but SSH.
   - VPS 1 (builder): 4 vCPU, 8 GB RAM, Docker installed.
   - VPS 2 (signer): small model. Firewall: SSH from your IP only, signer API reachable only from VPS 1's IP.
 - [ ] Supabase: create a project (free plan for dev).

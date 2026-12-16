@@ -3,6 +3,12 @@
 All notable changes to `@forge/core`. Versions follow semantic versioning. Consumers (the
 launchpad template, the signer, the web app) pin an exact version, never a range.
 
+## 0.4.0 — 2026-11-08
+
+No change in the package sources; released with `@forgedevv/shared` 0.4.0 (client sites on
+Cloudflare Workers), which it depends on at that exact version. The launchpad template pins both
+at 0.4.0 or later (`prepare-template-repo` refuses an older pin).
+
 ## 0.3.1 — 2026-10-17
 
 ### Fixed
